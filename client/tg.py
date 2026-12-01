@@ -30,6 +30,7 @@ MAX_ALBUM = 10
 REPEAT_PERIODS = {'daily': 86400, 'weekly': 7 * 86400, 'biweekly': 14 * 86400, 'monthly': 30 * 86400,
                   'quarterly': 91 * 86400, 'semiannual': 182 * 86400, 'yearly': 365 * 86400}
 WHEN_ONLINE = 0x7FFFFFFE  # special schedule date: deliver when the recipient comes online
+RICH_TEXT_LIMIT = 8192  # characters of rendered text Telegram keeps in one rich message (measured)
 LOCK_WAIT = int(os.environ.get('TG_LOCK_WAIT', '60'))  # seconds a command queues for the account
 SEND_REQUESTS = ('SendMessageRequest', 'SendMediaRequest', 'SendMultiMediaRequest')
 
@@ -293,9 +294,17 @@ async def write_rich(client, args, content):
             rich = getattr(m, 'rich_message', None)
             checks.append(dict(message_id=message_id, chat_id=m.chat_id, sender_id=m.sender_id,
                                via_bot_id=m.via_bot_id, rich_message=rich is not None,
+                               partial=bool(getattr(rich, 'part', False)),
+                               text_chars=len(rich_text(rich)) if rich else 0,
                                block_types=[type(b).__name__ for b in rich.blocks] if rich else []))
-        record.update(status='verified' if checks and all(c['rich_message'] for c in checks) else 'accepted_unverified',
-                      messages=checks)
+        status = 'verified' if checks and all(c['rich_message'] for c in checks) else 'accepted_unverified'
+        if any(c['partial'] for c in checks):
+            # Telegram keeps about 8192 characters of text and silently drops the rest.
+            status = 'partial'
+            record['warning'] = (f'Telegram kept only the first {sum(c["text_chars"] for c in checks)} characters '
+                                 f'and dropped the rest (limit about {RICH_TEXT_LIMIT} characters of text). '
+                                 'Shorten the message and fix it with rich-edit, or split it into several messages.')
+        record.update(status=status, messages=checks)
     except Exception as exc:
         record.update(status='accepted_unverified', verification_error=type(exc).__name__)
     receipt.write_text(json.dumps(record, ensure_ascii=False, indent=2))

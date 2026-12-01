@@ -54,6 +54,22 @@ class Rich(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(tg.UserError):
                 tg.validate_rich_target(self.args(target=target))
 
+    async def test_truncated_message_is_reported(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(tg, 'PRIVATE', Path(d)):
+            response = tg.types.Updates(updates=[tg.types.UpdateMessageID(id=42, random_id=123456)],
+                                        users=[], chats=[], date=None, seq=1)
+            client = AsyncMock(return_value=response)
+            client.get_input_entity.return_value = tg.types.InputPeerSelf()
+            heading = tg.types.PageBlockHeading1(text=tg.types.TextPlain('Title'))
+            client.get_messages.return_value = SimpleNamespace(
+                chat_id=1, sender_id=1, via_bot_id=None,
+                rich_message=tg.types.RichMessage(blocks=[heading], photos=[], documents=[], part=True))
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                await tg.write_rich(client, self.args(), tg.types.InputRichMessageMarkdown('# Title'))
+            result = json.loads(out.getvalue())
+            self.assertEqual(result['status'], 'partial')
+            self.assertIn('first 5 characters', result['warning'])
+
     async def test_native_send_and_edit_readback(self):
         for command in ('rich-send', 'rich-edit'):
             with tempfile.TemporaryDirectory() as d, patch.object(tg, 'PRIVATE', Path(d)):
