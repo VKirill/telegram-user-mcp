@@ -22,7 +22,26 @@ class Tools(unittest.TestCase):
         self.assertEqual(names, {"telegram_status", "telegram_dialogs", "telegram_search", "telegram_history",
                                  "telegram_info", "telegram_download", "telegram_post", "telegram_send_file",
                                  "telegram_export", "telegram_export_status", "telegram_export_cancel",
-                                 "telegram_scheduled", "telegram_unschedule", "telegram_transcribe"})
+                                 "telegram_scheduled", "telegram_unschedule", "telegram_transcribe",
+                                 "telegram_rich_send", "telegram_rich_edit"})
+
+    def test_rich_tools_pass_body_on_stdin(self):
+        send = tg_mcp.BY_NAME["telegram_rich_send"]
+        a = dict(target="me", markdown="# Hi\n\n| a | b |", reply_to=7, silent=True, execute=True)
+        self.assertEqual(send["argv"](a), ["rich-send", "me", "--markdown-stdin", "--reply-to", "7",
+                                           "--silent", "--execute"])
+        self.assertEqual(send["stdin"](a), "# Hi\n\n| a | b |")
+        edit = tg_mcp.BY_NAME["telegram_rich_edit"]
+        b = dict(target="@x", html="<h1>Hi</h1>", message_id=5)
+        self.assertEqual(edit["argv"](b), ["rich-edit", "@x", "--html-stdin", "--message-id", "5"])
+        self.assertEqual(edit["stdin"](b), "<h1>Hi</h1>")
+        for bad in ({"target": "me"}, {"target": "me", "markdown": "a", "html": "b"}):
+            self.assertTrue(tg_mcp.call_tool("telegram_rich_send", bad).startswith("Error: Pass exactly one"))
+
+    def test_initialize_has_instructions(self):
+        r = tg_mcp.handle({"method": "initialize", "id": 1})["result"]
+        self.assertIn("telegram_rich_send", r["instructions"])
+        self.assertEqual(r["serverInfo"]["version"], tg_mcp.VERSION)
 
     def test_history_passes_period_and_search(self):
         self.assertEqual(argv("telegram_history", target="@x", limit=5, search="договор",
