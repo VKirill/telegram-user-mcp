@@ -821,6 +821,7 @@ async def run(args):
             async for msg in client.iter_messages(None, search=args.query, limit=scan):
                 if args.only_private and not msg.is_private:
                     continue
+                await complete_rich(client, msg)  # a long rich message arrives cut to its first blocks
                 chat = msg.chat
                 name = (getattr(chat, 'title', None) or getattr(chat, 'username', None)
                         or ' '.join(filter(None, (getattr(chat, 'first_name', None),

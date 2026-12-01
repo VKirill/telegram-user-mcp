@@ -533,7 +533,7 @@ TOOLS.extend(EXPORT_TOOLS)
 
 BY_NAME = {t["name"]: t for t in TOOLS}
 
-VERSION = "1.3.4"
+VERSION = "1.3.5"
 INSTRUCTIONS = """Tools for the owner's own Telegram account (a user account, not a bot).
 - Every write (telegram_post, telegram_send_file, telegram_rich_send, telegram_rich_edit, telegram_unschedule) is a dry run unless execute=true. Show the dry run to the user and send with execute=true only when the user asked for that exact send.
 - Plain text goes through telegram_post; it understands **bold**, __italic__, ~~strike~~, `code`, ```code blocks``` and [text](url) (a single *asterisk* stays as is, no spoilers). Structured posts (headings, tables, lists, collapsible details, formulas, media galleries) go through telegram_rich_send with rich Markdown; edit them with telegram_rich_edit. Test a new layout in Saved Messages (target "me") first. In a long rich post Telegram apps show about the first 8 000 characters and the rest behind "Show more"; the tools read and export the whole text. The hard limit is 32 768 characters of text: longer posts are refused with RICH_MESSAGE_TEXT_TOO_LONG, so split them.
