@@ -1,0 +1,22 @@
+# One MCP server per account: systemctl enable --now telegram-user-mcp@main
+# Token: put a long random string into /opt/telegram-user-mcp/private/mcp-token (mode 600).
+[Unit]
+Description=Telegram user MCP (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=telegram
+WorkingDirectory=/opt/telegram-user-mcp
+Environment=TG_ACCOUNT_DIR=%i
+# Listen on localhost or a private interface only (VPN/WireGuard), never a public one.
+Environment=TG_MCP_HOST=127.0.0.1
+Environment=TG_MCP_PORT=12020
+Environment=TG_MCP_TOKEN_FILE=/opt/telegram-user-mcp/private/mcp-token
+ExecStart=/opt/telegram-user-mcp/venv/bin/python /opt/telegram-user-mcp/tg_mcp_http.py
+Restart=always
+RestartSec=3
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target

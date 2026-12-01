@@ -1,0 +1,620 @@
+#!/usr/bin/env python3
+"""Local Telegram user client. Credentials and session stay in private/."""
+import argparse
+import asyncio
+import fcntl
+import json
+import os
+import re
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlparse, parse_qs
+
+from dotenv import dotenv_values
+from telethon import TelegramClient, errors, utils
+from telethon.tl import functions, types
+
+ROOT = Path(__file__).resolve().parent
+# Session and API credentials. TG_PRIVATE_DIR lets one copy of this file serve several accounts.
+PRIVATE = Path(os.environ.get('TG_PRIVATE_DIR') or (ROOT / 'private'))
+DEVICE_MODEL = os.environ.get('TG_DEVICE_MODEL', 'telegram-user-mcp')
+
+# Files for sending live only in the outbox; anything else on the host (sessions,
+# credentials) can never be attached. Agents copy files here or pass a URL.
+STACK = ROOT.parent.parent if ROOT.parent.name == 'accounts' else PRIVATE.parent
+OUTBOX = Path(os.environ.get('TG_OUTBOX') or (STACK / 'outbox'))
+MAX_FILE_BYTES = 2000 * 1024 * 1024  # Telegram limit for non-Premium accounts
+MAX_ALBUM = 10
+
+
+class UserError(Exception):
+    pass
+
+
+def emit(value):
+    print(json.dumps(value, ensure_ascii=False, default=str), flush=True)
+
+
+def parse_target(value):
+    """Return (entity, message_id, topic_id); never auto-join invite links."""
+    value = value.strip()
+    if value == 'me':
+        return 'me', None, None
+    if re.fullmatch(r'-?\d+', value):
+        return int(value), None, None
+    if value.startswith('@') and re.fullmatch(r'@[A-Za-z0-9_]+', value):
+        return value, None, None
+    if re.fullmatch(r'[A-Za-z][A-Za-z0-9_]+', value):
+        return value, None, None
+    if value.startswith(('t.me/', 'telegram.me/')):
+        value = 'https://' + value
+    u = urlparse(value)
+    if u.scheme not in ('http', 'https') or u.hostname not in ('t.me', 'telegram.me', 'www.t.me'):
+        raise UserError('Expected a Telegram link, @username, numeric chat ID, or me')
+    parts = [p for p in u.path.split('/') if p]
+    if not parts or parts[0] in ('joinchat', 'addlist', 'share', 'proxy', 'socks') or parts[0].startswith('+'):
+        raise UserError('Invite/service links are not chat targets; no automatic joining')
+    if parts[0] == 's':
+        parts = parts[1:]
+    if not parts:
+        raise UserError('Missing Telegram username')
+    if parts[0] == 'c':
+        if len(parts) < 2 or not parts[1].isdigit():
+            raise UserError('Invalid private chat link')
+        entity, tail = int('-100' + parts[1]), parts[2:]
+    else:
+        if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]+', parts[0]):
+            raise UserError('Invalid Telegram username')
+        entity, tail = parts[0], parts[1:]
+    if len(tail) > 2 or any(not t.isdigit() or int(t) < 1 for t in tail):
+        raise UserError('Invalid post/topic link')
+    query = parse_qs(u.query)
+    if 'comment' in query:
+        raise UserError('Comment links require resolving the linked discussion; use the channel post link first')
+    message = int(tail[-1]) if tail else None
+    topic = int(tail[0]) if len(tail) == 2 else None
+    if query.get('thread'):
+        topic = int(query['thread'][0])
+    return entity, message, topic
+
+
+def message_record(m):
+    f = m.file
+    rich = getattr(m, 'rich_message', None)
+    return dict(id=m.id, chat_id=m.chat_id, date=m.date, sender_id=m.sender_id,
+                text=m.raw_text, grouped_id=m.grouped_id,
+                reply_to_msg_id=m.reply_to_msg_id,
+                file=None if not f else dict(name=f.name, ext=f.ext, size=f.size,
+                                             mime_type=f.mime_type),
+                views=m.views, forwards=m.forwards,
+                rich_message=None if rich is None else dict(
+                    blocks=[b.to_dict() for b in rich.blocks],
+                    partial=bool(rich.part), rtl=bool(rich.rtl),
+                    photo_count=len(rich.photos), document_count=len(rich.documents)))
+
+
+def rich_content(args):
+    path = Path(args.markdown_file or args.html_file).expanduser()
+    content = path.read_text(encoding='utf-8')
+    if not content.strip():
+        raise UserError('Rich message content is empty')
+    # Limit applies to rendered text, not markup; Telegram validates final limits.
+    if len(content.encode('utf-8')) > 1024 * 1024:
+        raise UserError('Rich source exceeds the local 1 MiB input limit')
+    if args.markdown_file:
+        return types.InputRichMessageMarkdown(content, rtl=args.rtl or None)
+    return types.InputRichMessageHTML(content, rtl=args.rtl or None)
+
+
+def validate_rich_target(args):
+    entity, message_id, topic = parse_target(args.target)
+    if message_id or topic:
+        raise UserError('Use a chat target; pass the message ID explicitly for rich-edit or --reply-to')
+    return entity
+
+
+async def write_rich(client, args, content):
+    peer, _, _ = await resolve(client, args.target)
+    if args.command == 'rich-send':
+        request = functions.messages.SendMessageRequest(
+            peer=peer, message='', rich_message=content,
+            silent=args.silent or None, random_id=args.random_id,
+            reply_to=types.InputReplyToMessage(args.reply_to) if args.reply_to else None)
+    else:
+        request = functions.messages.EditMessageRequest(
+            peer=peer, id=args.message_id, rich_message=content)
+    # Persist the target and random_id before sending. Never store the body or secrets.
+    import tempfile
+    receipts = PRIVATE / 'rich-receipts'
+    receipts.mkdir(mode=0o700, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix='operation-', suffix='.json', dir=receipts)
+    os.close(fd)
+    receipt = Path(name)
+    record = dict(operation=args.command, target=args.target, status='pending',
+                  random_id=getattr(request, 'random_id', None),
+                  message_id=getattr(args, 'message_id', None))
+    receipt.write_text(json.dumps(record))
+    try:
+        result = await client(request)
+    except Exception as exc:
+        record.update(status='failed_or_unknown', error=type(exc).__name__)
+        receipt.write_text(json.dumps(record))
+        emit(dict(operation=args.command, status='failed_or_unknown', receipt=str(receipt),
+                  random_id=record['random_id'], retry_note='Check the target before retrying; reuse random_id for sends'))
+        raise
+    # Mark server acceptance before readback, so a verification error cannot trigger a resend.
+    ids = [u.id for u in getattr(result, 'updates', []) if isinstance(u, types.UpdateMessageID)]
+    if isinstance(result, types.UpdateShortSentMessage):
+        ids = [result.id]
+    if args.command == 'rich-edit':
+        ids = [args.message_id]
+    if not ids:
+        ids = [u.message.id for u in getattr(result, 'updates', [])
+               if isinstance(u, (types.UpdateNewMessage, types.UpdateNewChannelMessage))]
+    ids = list(dict.fromkeys(ids))
+    record.update(status='accepted', message_ids=ids)
+    receipt.write_text(json.dumps(record))
+    try:
+        checks = []
+        for message_id in ids:
+            m = await client.get_messages(peer, ids=message_id)
+            rich = getattr(m, 'rich_message', None)
+            checks.append(dict(message_id=message_id, chat_id=m.chat_id, sender_id=m.sender_id,
+                               via_bot_id=m.via_bot_id, rich_message=rich is not None,
+                               block_types=[type(b).__name__ for b in rich.blocks] if rich else []))
+        record.update(status='verified' if checks and all(c['rich_message'] for c in checks) else 'accepted_unverified',
+                      messages=checks)
+    except Exception as exc:
+        record.update(status='accepted_unverified', verification_error=type(exc).__name__)
+    receipt.write_text(json.dumps(record, ensure_ascii=False, indent=2))
+    emit(dict(record, receipt=str(receipt)))
+
+
+def outbox_file(value):
+    OUTBOX.mkdir(mode=0o700, parents=True, exist_ok=True)
+    base = OUTBOX.resolve()
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = base / path
+    path = path.resolve()  # follows symlinks: a link to a private file is rejected
+    if path == base or base not in path.parents:
+        raise UserError(f'Files must be inside the outbox {base}')
+    if not path.is_file():
+        raise UserError(f'File not found in the outbox: {value}')
+    size = path.stat().st_size
+    if size == 0:
+        raise UserError(f'File is empty: {path.name}')
+    if size > MAX_FILE_BYTES:
+        raise UserError(f'File exceeds the 2000 MiB Telegram limit: {path.name}')
+    return path
+
+
+def check_url(value):
+    u = urlparse(value)
+    if u.scheme not in ('http', 'https') or not u.hostname:
+        raise UserError('Only http(s) URLs can be fetched')
+    return value
+
+
+def fetch_url(url):
+    import shutil
+    import tempfile
+    import urllib.request
+    OUTBOX.mkdir(mode=0o700, parents=True, exist_ok=True)
+    name = re.sub(r'[^A-Za-z0-9._-]+', '_', Path(urlparse(url).path).name)[-120:].strip('._') or 'file'
+    folder = Path(tempfile.mkdtemp(prefix='url-', dir=OUTBOX))
+    dest = folder / name
+    total = 0
+    try:
+        request = urllib.request.Request(url, headers={'User-Agent': 'tg-outbox/1.0'})
+        with urllib.request.urlopen(request, timeout=60) as response, dest.open('wb') as out:
+            while True:
+                chunk = response.read(1 << 20)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_FILE_BYTES:
+                    raise UserError('URL content exceeds the 2000 MiB Telegram limit')
+                out.write(chunk)
+    except UserError:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    except Exception as exc:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise UserError(f'Could not download the URL ({type(exc).__name__})')
+    if total == 0:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise UserError('URL returned an empty file')
+    return dest
+
+
+def validate_send(args):
+    entity, message_id, topic = parse_target(args.target)
+    if message_id or topic:
+        raise UserError('Use a chat target (@username, ID or me), not a message link')
+    files = [outbox_file(f) for f in args.file]
+    if args.url:
+        check_url(args.url)
+    count = len(files) + (1 if args.url else 0)
+    if count > MAX_ALBUM:
+        raise UserError(f'At most {MAX_ALBUM} files per send (one album)')
+    if args.thumb and count != 1:
+        raise UserError('--thumb works only with exactly one file')
+    thumb = outbox_file(args.thumb) if args.thumb else None
+    if not count and not (args.text or '').strip():
+        raise UserError('Nothing to send: pass --text and/or files')
+    return files, thumb
+
+
+async def send_messages(client, args, files, thumb):
+    peer, _, _ = await resolve(client, args.target)
+    recipient = await client.get_entity(peer)
+    if not isinstance(recipient, types.User):
+        raise UserError('Sending is limited to private chats (a user or me)')
+    who = dict(id=recipient.id, username=recipient.username, bot=bool(recipient.bot),
+               name=' '.join(filter(None, (recipient.first_name, recipient.last_name))) or None)
+    text = args.text or ''
+    planned = [dict(name=f.name, size=f.stat().st_size) for f in files]
+    if args.url:
+        planned.append(dict(url=args.url))
+    if not args.execute:
+        emit(dict(operation='send', dry_run=True, recipient=who, files=planned,
+                  text_chars=len(text), thumb=thumb.name if thumb else None,
+                  note='Nothing was sent. Check the recipient, then repeat with --execute.'))
+        return
+    import shutil
+    import tempfile
+    fetched = fetch_url(args.url) if args.url else None
+    if fetched:
+        files = files + [fetched]
+    receipts = PRIVATE / 'send-receipts'
+    receipts.mkdir(mode=0o700, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix='send-', suffix='.json', dir=receipts)
+    os.close(fd)
+    receipt = Path(name)
+    record = dict(operation='send', recipient=who, status='pending',
+                  files=[dict(name=f.name, size=f.stat().st_size) for f in files], text_chars=len(text))
+    receipt.write_text(json.dumps(record, ensure_ascii=False))
+    try:
+        if not files:
+            result = await client.send_message(peer, text, silent=args.silent or None)
+        elif len(files) == 1:
+            result = await client.send_file(
+                peer, str(files[0]), caption=text or None, force_document=args.as_document,
+                supports_streaming=not args.as_document, thumb=str(thumb) if thumb else None,
+                silent=args.silent or None)
+        else:
+            result = await client.send_file(
+                peer, [str(f) for f in files], caption=[text] + [''] * (len(files) - 1),
+                force_document=args.as_document, supports_streaming=not args.as_document,
+                silent=args.silent or None)
+    except Exception as exc:
+        record.update(status='failed_or_unknown', error=type(exc).__name__)
+        receipt.write_text(json.dumps(record, ensure_ascii=False))
+        emit(dict(operation='send', status='failed_or_unknown', receipt=str(receipt),
+                  retry_note='Check the chat before retrying: the message may have been delivered'))
+        raise
+    sent = result if isinstance(result, list) else [result]
+    record.update(status='accepted', message_ids=[m.id for m in sent])
+    receipt.write_text(json.dumps(record, ensure_ascii=False))
+    checks = []
+    for m in sent:
+        f = m.file
+        checks.append(dict(message_id=m.id, chat_id=m.chat_id, date=m.date,
+                           kind='video' if m.video else 'gif' if m.gif else 'photo' if m.photo
+                           else 'document' if m.document else 'text',
+                           file=None if not f else dict(name=f.name, size=f.size, mime_type=f.mime_type,
+                                                        duration=getattr(f, 'duration', None))))
+    record.update(status='verified', messages=checks)
+    removed = []
+    if fetched:
+        shutil.rmtree(fetched.parent, ignore_errors=True)
+        removed.append(fetched.name)
+    if args.delete_after:
+        for f in files:
+            if f != fetched and f.exists():
+                f.unlink()
+                removed.append(f.name)
+        if thumb and thumb.exists():
+            thumb.unlink()
+    record['removed_from_outbox'] = removed
+    receipt.write_text(json.dumps(record, ensure_ascii=False, default=str, indent=2))
+    emit(dict(record, receipt=str(receipt)))
+
+
+def read_secret_file(path):
+    if path.exists():
+        path.chmod(0o600)
+        return dotenv_values(path, interpolate=False)
+    return {}
+
+
+def consume_login_secret(key):
+    path = PRIVATE / 'login.env'
+    values = read_secret_file(path)
+    value = values.get(key)
+    if not value:
+        raise UserError('Missing ' + key + ' in private/login.env (see README: Login)')
+    path.unlink()
+    return value
+
+
+async def resolve(client, target):
+    entity, message, topic = parse_target(target)
+    try:
+        peer = await client.get_input_entity(entity)
+    except ValueError:
+        if not isinstance(entity, int):
+            raise
+        # Populate the access-hash cache for private dialogs after first login.
+        async for dialog in client.iter_dialogs():
+            if dialog.id == entity:
+                peer = dialog.input_entity
+                break
+        else:
+            raise UserError('Chat is not accessible to this account')
+    return peer, message, topic
+
+
+async def selected_messages(client, args):
+    peer, message_id, topic = await resolve(client, args.target)
+    if args.command == 'post' or (args.command == 'download' and message_id):
+        if not message_id:
+            raise UserError('A link to a specific message is required')
+        m = await client.get_messages(peer, ids=message_id)
+        if not m:
+            raise UserError('Message unavailable or deleted')
+        if getattr(args, 'album', False) and m.grouped_id:
+            neighbors = await client.get_messages(peer, ids=list(range(max(1, m.id - 20), m.id + 21)))
+            for item in sorted((x for x in neighbors if x and x.grouped_id == m.grouped_id), key=lambda x: x.id):
+                yield item
+        else:
+            yield m
+        return
+    if message_id and not topic:
+        raise UserError('For history use a chat link; for one message use post/download')
+    kwargs = dict(limit=args.limit, search=getattr(args, 'search', None) or None)
+    if topic:
+        kwargs['reply_to'] = topic
+    if getattr(args, 'before', None):
+        kwargs['offset_date'] = args.before
+    async for m in client.iter_messages(peer, **kwargs):
+        if getattr(args, 'after', None) and m.date < args.after:
+            break
+        yield m
+
+
+async def download_record(client, m, out):
+    record = message_record(m)
+    # Unique directory prevents overwriting originals on reruns.
+    import tempfile
+    folder = Path(tempfile.mkdtemp(prefix=f'{m.chat_id}_{m.id}_', dir=out))
+    ext = m.file.ext or ''
+    if not re.fullmatch(r'\.[a-zA-Z0-9]{1,12}', ext):
+        ext = '.bin'
+    partial = folder / ('media' + ext + '.partial')
+    result = await client.download_media(m, file=str(partial))
+    if not result:
+        raise UserError('Telegram did not return a downloadable file')
+    actual = Path(result)
+    if m.file.size is not None and actual.stat().st_size != m.file.size:
+        raise UserError('Downloaded size differs from Telegram metadata; partial file retained')
+    final = folder / ('media' + ext)
+    actual.rename(final)
+    record['downloaded_to'] = str(final)
+    record['downloaded_bytes'] = final.stat().st_size
+    (folder / 'message.json').write_text(json.dumps(record, ensure_ascii=False, default=str, indent=2))
+    return record
+
+
+async def run(args):
+    content = None
+    if args.command in ('rich-send', 'rich-edit'):
+        validate_rich_target(args)
+        content = rich_content(args)
+        if not args.execute:
+            emit(dict(operation=args.command, target=args.target, dry_run=True,
+                      input_type=type(content).__name__,
+                      message_id=getattr(args, 'message_id', None),
+                      note='Local input check only; no network or send. Add --execute for an authorized action.'))
+            return
+    send_plan = validate_send(args) if args.command == 'send' else None
+    credentials = read_secret_file(PRIVATE / 'credentials.env')
+    for key in ('TG_API_ID', 'TG_API_HASH', 'TG_PHONE'):
+        if os.environ.get(key):
+            credentials[key] = os.environ[key]
+    if not credentials.get('TG_API_ID') or not credentials.get('TG_API_HASH'):
+        if args.command == 'status':
+            emit(dict(authorized=False, credentials_configured=False))
+            return
+        raise UserError('Configure TG_API_ID and TG_API_HASH in private/credentials.env (see README: Login)')
+    api_id = credentials['TG_API_ID']
+    api_hash = credentials['TG_API_HASH']
+    if not api_id.isdigit() or not re.fullmatch(r'[0-9a-fA-F]{32}', api_hash):
+        raise UserError('API ID must be numeric; API hash must contain exactly 32 hexadecimal characters')
+    client = TelegramClient(str(PRIVATE / 'account'), int(api_id), api_hash,
+                            device_model=DEVICE_MODEL, app_version='1.0',
+                            receive_updates=False, flood_sleep_threshold=0,
+                            request_retries=2, connection_retries=2)
+    await client.connect()
+    try:
+        authorized = await client.is_user_authorized()
+        if args.command == 'status':
+            me = await client.get_me() if authorized else None
+            emit(dict(authorized=authorized, credentials_configured=True,
+                      user_id=me.id if me else None, username=me.username if me else None))
+            return
+        if args.command in ('login-start', 'login-code', 'login-password'):
+            pending = PRIVATE / 'pending.json'
+            if authorized:
+                pending.unlink(missing_ok=True)
+                (PRIVATE / 'login.env').unlink(missing_ok=True)
+                emit(dict(authorized=True))
+                return
+            phone = credentials.get('TG_PHONE')
+            if args.command == 'login-start':
+                if not phone:
+                    raise UserError('Missing TG_PHONE in credentials.env')
+                result = await client.send_code_request(phone)
+                pending.write_text(json.dumps(dict(phone_code_hash=result.phone_code_hash)))
+                emit(dict(status='code_sent', delivery=type(result.type).__name__))
+                return
+            try:
+                if args.command == 'login-code':
+                    if not pending.exists():
+                        raise UserError('Run login-start first')
+                    code = consume_login_secret('TG_LOGIN_CODE')
+                    await client.sign_in(phone, code=code,
+                                         phone_code_hash=json.loads(pending.read_text())['phone_code_hash'])
+                else:
+                    await client.sign_in(password=consume_login_secret('TG_2FA_PASSWORD'))
+            except errors.SessionPasswordNeededError:
+                emit(dict(status='password_required'))
+                return
+            pending.unlink(missing_ok=True)
+            me = await client.get_me()
+            emit(dict(authorized=True, user_id=me.id, username=me.username))
+            return
+        if not authorized:
+            raise UserError('Account is not authorized; complete login first')
+        if content is not None:
+            await write_rich(client, args, content)
+        elif send_plan is not None:
+            await send_messages(client, args, *send_plan)
+        elif args.command == 'dialogs':
+            async for d in client.iter_dialogs(limit=args.limit):
+                emit(dict(id=d.id, title=d.name, username=getattr(d.entity, 'username', None),
+                          is_user=d.is_user, is_group=d.is_group, is_channel=d.is_channel))
+        elif args.command == 'search':
+            # Without an entity Telethon searches every dialog at once. The private-chat
+            # filter applies after the results arrive, so scan extra: otherwise groups
+            # and channels would eat the limit.
+            scan = args.limit * 8 if args.only_private else args.limit
+            found = 0
+            async for msg in client.iter_messages(None, search=args.query, limit=scan):
+                if args.only_private and not msg.is_private:
+                    continue
+                chat = msg.chat
+                name = (getattr(chat, 'title', None) or getattr(chat, 'username', None)
+                        or ' '.join(filter(None, (getattr(chat, 'first_name', None),
+                                                  getattr(chat, 'last_name', None)))) or None)
+                emit(dict(chat_id=msg.chat_id, chat=name, is_private=bool(msg.is_private),
+                          message_id=msg.id, date=msg.date.isoformat(),
+                          text=(msg.text or '')[:args.snippet]))
+                found += 1
+                if found >= args.limit:
+                    break
+            emit(dict(query=args.query, found=found))
+        elif args.command == 'info':
+            peer, message, topic = await resolve(client, args.target)
+            e = await client.get_entity(peer)
+            emit(dict(id=utils.get_peer_id(e), title=getattr(e, 'title', None),
+                      username=getattr(e, 'username', None), type=type(e).__name__,
+                      message_id=message, topic_id=topic))
+        else:
+            out = None
+            if args.command == 'download':
+                out = Path(args.output).expanduser().resolve()
+                out.mkdir(parents=True, exist_ok=True)
+            async for m in selected_messages(client, args):
+                record = message_record(m)
+                if out:
+                    if not m.file:
+                        continue
+                    record = await download_record(client, m, out)
+                emit(record)
+    finally:
+        await client.disconnect()
+
+
+def date_arg(value):
+    try:
+        result = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        return result.replace(tzinfo=timezone.utc) if result.tzinfo is None else result.astimezone(timezone.utc)
+    except ValueError:
+        raise argparse.ArgumentTypeError('Use ISO date or timestamp, e.g. 2026-09-01T00:00:00+02:00')
+
+
+def positive(value):
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError('Limit must be positive')
+    return n
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='command', required=True)
+    for command in ('status', 'login-start', 'login-code', 'login-password'):
+        sub.add_parser(command)
+    sub.add_parser('dialogs').add_argument('--limit', type=positive, default=30)
+    for command in ('rich-send', 'rich-edit'):
+        p = sub.add_parser(command, help='Native MTProto rich message; dry-run unless --execute')
+        p.add_argument('target', help='Chat @username, ID, link, or me; not a post link')
+        group = p.add_mutually_exclusive_group(required=True)
+        group.add_argument('--markdown-file')
+        group.add_argument('--html-file')
+        p.add_argument('--rtl', action='store_true')
+        p.add_argument('--execute', action='store_true', help='Perform the authorized send/edit')
+        if command == 'rich-send':
+            p.add_argument('--silent', action='store_true')
+            p.add_argument('--reply-to', type=positive)
+            p.add_argument('--random-id', type=int, help='Reuse the receipt random_id only when retrying the same send')
+        else:
+            p.add_argument('--message-id', type=positive, required=True)
+    p = sub.add_parser('send', help='Send text and/or files to a private chat; dry-run unless --execute')
+    p.add_argument('target', help='@username, user ID, or me (private chats only)')
+    p.add_argument('--text', help='Message text, or caption of the first file')
+    p.add_argument('--file', action='append', default=[], help=f'File inside the outbox; repeat for an album (max {MAX_ALBUM})')
+    p.add_argument('--url', help='http(s) URL to fetch into the outbox and send')
+    p.add_argument('--thumb', help='Preview image inside the outbox (single file only)')
+    p.add_argument('--as-document', action='store_true', help='Send as a file instead of media')
+    p.add_argument('--silent', action='store_true')
+    p.add_argument('--delete-after', action='store_true', help='Remove sent outbox files after success')
+    p.add_argument('--execute', action='store_true', help='Perform the authorized send')
+    p = sub.add_parser('search', help='Search messages across every chat at once')
+    p.add_argument('query')
+    p.add_argument('--limit', type=positive, default=50, help='Maximum matches returned')
+    p.add_argument('--only-private', action='store_true', help='One-to-one chats only')
+    p.add_argument('--snippet', type=positive, default=400, help='Characters of text per match')
+    for command in ('info', 'post', 'history', 'download'):
+        p = sub.add_parser(command)
+        p.add_argument('target', help='t.me link, @username, chat ID, or me')
+        if command in ('post', 'download'):
+            p.add_argument('--album', action='store_true', help='Include neighboring messages of the same album')
+        if command in ('history', 'download'):
+            p.add_argument('--limit', type=positive, default=100, help='Maximum messages inspected (not files)')
+            p.add_argument('--search')
+            p.add_argument('--after', type=date_arg, help='Inclusive; bare dates use UTC')
+            p.add_argument('--before', type=date_arg, help='Exclusive; bare dates use UTC')
+        if command == 'download':
+            p.add_argument('--output', required=True)
+    args = parser.parse_args()
+    if getattr(args, 'after', None) and getattr(args, 'before', None) and args.after >= args.before:
+        parser.error('--after must precede --before')
+    PRIVATE.mkdir(mode=0o700, exist_ok=True)
+    PRIVATE.chmod(0o700)
+    try:
+        with (PRIVATE / 'client.lock').open('a') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise UserError('Another Telegram command is running; run commands sequentially')
+            asyncio.run(run(args))
+    except errors.FloodWaitError as e:
+        emit(dict(error='FloodWaitError', retry_after_seconds=e.seconds))
+        return 2
+    except (UserError, ValueError, OSError) as e:
+        # Only our explicitly authored validation messages are safe to display.
+        emit(dict(error=type(e).__name__, detail=str(e) if isinstance(e, UserError) else 'Invalid input, local file or network operation failed'))
+        return 1
+    except Exception as e:
+        emit(dict(error=type(e).__name__, detail='Operation failed; credentials and request details omitted'))
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

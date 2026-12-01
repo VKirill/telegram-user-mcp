@@ -1,0 +1,11 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+private/
+accounts/
+outbox/
+triggers/*.json
+*.session*
+*.env
+.DS_Store

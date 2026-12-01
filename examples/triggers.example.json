@@ -1,0 +1,10 @@
+[
+  {
+    "name": "youtube-from-friend",
+    "from_ids": [123456789],
+    "private_only": true,
+    "pattern": "(?:https?://)?(?:(?:www|m|music)\\.)?(?:youtube\\.com/(?:watch\\?(?:\\S*&)?v=|shorts/|live/)|youtu\\.be/)[A-Za-z0-9_-]{6,}",
+    "argv": ["/usr/local/bin/my-downloader", "--from-telegram"],
+    "on_start": false
+  }
+]

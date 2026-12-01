@@ -1,0 +1,18 @@
+# Incoming-message triggers for one account: systemctl enable --now telegram-user-triggers@main
+# Rules: /opt/telegram-user-mcp/triggers/<account>.json (see examples/triggers.example.json)
+[Unit]
+Description=Telegram user triggers (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=telegram
+WorkingDirectory=/opt/telegram-user-mcp
+Environment=TG_ACCOUNT_DIR=%i
+ExecStart=/opt/telegram-user-mcp/venv/bin/python /opt/telegram-user-mcp/tg_triggers.py
+Restart=always
+RestartSec=10
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target
