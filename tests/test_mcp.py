@@ -23,7 +23,7 @@ class Tools(unittest.TestCase):
                                  "telegram_info", "telegram_download", "telegram_post", "telegram_send_file",
                                  "telegram_export", "telegram_export_status", "telegram_export_cancel",
                                  "telegram_scheduled", "telegram_unschedule", "telegram_transcribe",
-                                 "telegram_rich_send", "telegram_rich_edit"})
+                                 "telegram_rich_send", "telegram_rich_edit", "telegram_edit"})
 
     def test_rich_tools_pass_body_on_stdin(self):
         send = tg_mcp.BY_NAME["telegram_rich_send"]
