@@ -430,7 +430,7 @@ async def send_messages(client, args, files, thumb):
         emit(dict(operation='send', dry_run=True, recipient=who, files=planned,
                   text_chars=len(text), thumb=thumb.name if thumb else None,
                   scheduled_for=schedule_label(args.at), repeat=args.repeat, protect=args.protect,
-                  note='Nothing was sent. Check the recipient, then repeat with --execute.'))
+                  note='Nothing was sent. Check the recipient, then repeat with execute: true (--execute on the command line).'))
         return
     import shutil
     import tempfile
@@ -562,7 +562,7 @@ async def change_scheduled(client, args):
     targets = [scheduled_record(_wrap(client, found[i], result)) for i in args.id]
     if not args.execute:
         emit(dict(operation=action, dry_run=True, messages=targets,
-                  note='Nothing changed. Check the messages, then repeat with --execute.'))
+                  note='Nothing changed. Check the messages, then repeat with execute: true (--execute on the command line).'))
         return
     request = (functions.messages.SendScheduledMessagesRequest if args.send_now
                else functions.messages.DeleteScheduledMessagesRequest)(peer=peer, id=list(args.id))
@@ -822,7 +822,7 @@ async def run(args):
             emit(dict(operation=args.command, target=args.target, dry_run=True,
                       input_type=type(content).__name__,
                       message_id=getattr(args, 'message_id', None),
-                      note='Local input check only; no network or send. Add --execute for an authorized action.'))
+                      note='Local input check only; no network or send. Repeat with execute: true (--execute on the command line) to send.'))
             return
     send_plan = validate_send(args) if args.command == 'send' else None
     if args.command == 'login':

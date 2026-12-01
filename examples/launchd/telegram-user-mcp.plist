@@ -29,6 +29,9 @@
     <string>127.0.0.1</string>
     <key>TG_MCP_PORT</key>
     <string>12020</string>
+    <!-- the address agents use to reach this server; download links point here -->
+    <key>TG_MCP_PUBLIC_URL</key>
+    <string>http://127.0.0.1:12020</string>
     <key>TG_MCP_TOKEN_FILE</key>
     <string>INSTALL_DIR/private/mcp-token</string>
   </dict>
