@@ -33,6 +33,18 @@ class Rich(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(tg.UserError):
                 tg.rich_content(args)
 
+    async def test_stdin_source(self):
+        md = self.args(markdown_stdin=True)
+        with patch.object(tg.sys, 'stdin', io.StringIO('# From stdin')):
+            content = tg.rich_content(md)
+        self.assertEqual(type(content).__name__, 'InputRichMessageMarkdown')
+        self.assertEqual(content.markdown, '# From stdin')
+        html = self.args(html_stdin=True)
+        with patch.object(tg.sys, 'stdin', io.StringIO('<b>x</b>')):
+            self.assertEqual(type(tg.rich_content(html)).__name__, 'InputRichMessageHTML')
+        with patch.object(tg.sys, 'stdin', io.StringIO('   ')), self.assertRaises(tg.UserError):
+            tg.rich_content(self.args(markdown_stdin=True))
+
     async def test_html_and_wrong_target(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / 'post.html'

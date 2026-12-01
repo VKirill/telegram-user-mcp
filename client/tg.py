@@ -143,14 +143,19 @@ def message_record(m):
 
 
 def rich_content(args):
-    path = Path(args.markdown_file or args.html_file).expanduser()
-    content = path.read_text(encoding='utf-8')
+    markdown = bool(args.markdown_file or getattr(args, 'markdown_stdin', False))
+    if getattr(args, 'markdown_stdin', False) or getattr(args, 'html_stdin', False):
+        content = getattr(args, 'stdin_text', None)
+        if content is None:
+            content = args.stdin_text = sys.stdin.read()
+    else:
+        content = Path(args.markdown_file or args.html_file).expanduser().read_text(encoding='utf-8')
     if not content.strip():
         raise UserError('Rich message content is empty')
     # Limit applies to rendered text, not markup; Telegram validates final limits.
     if len(content.encode('utf-8')) > 1024 * 1024:
         raise UserError('Rich source exceeds the local 1 MiB input limit')
-    if args.markdown_file:
+    if markdown:
         return types.InputRichMessageMarkdown(content, rtl=args.rtl or None)
     return types.InputRichMessageHTML(content, rtl=args.rtl or None)
 
@@ -1039,6 +1044,8 @@ def main():
         group = p.add_mutually_exclusive_group(required=True)
         group.add_argument('--markdown-file')
         group.add_argument('--html-file')
+        group.add_argument('--markdown-stdin', action='store_true', help='Read rich Markdown from stdin')
+        group.add_argument('--html-stdin', action='store_true', help='Read rich HTML from stdin')
         p.add_argument('--rtl', action='store_true')
         p.add_argument('--execute', action='store_true', help='Perform the authorized send/edit')
         if command == 'rich-send':

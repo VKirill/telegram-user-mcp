@@ -2,9 +2,10 @@
 
 An MCP server that lets AI agents work with **your own Telegram account** (not a bot): read and search chats, download attachments, and send text and files to private chats. Built on [Telethon](https://docs.telethon.dev/) (MTProto user API).
 
-- 14 tools: status, dialogs, global search, chat history (period and text filters), chat info, download, send text, send files (albums, captions, thumbnails, voice messages), **scheduled and repeating messages**, **protection from forwarding**, **Telegram's own voice transcription**, and **full chat export** to JSON with all attachments, like Telegram Desktop's "Export chat history".
+- 16 tools: status, dialogs, global search, chat history (period and text filters), chat info, download, send text, send files (albums, captions, thumbnails, voice messages), **Rich Messages** (headings, tables, collapsible details, formulas, galleries), **scheduled and repeating messages**, **protection from forwarding**, **Telegram's own voice transcription**, and **full chat export** to JSON with all attachments, like Telegram Desktop's "Export chat history".
 - Sending is **dry-run by default**: without `execute: true` a tool only shows the resolved recipient and files.
-- Sending is limited to **private chats** (a user, or `me` for Saved Messages).
+- Plain text and files go only to **private chats** (a user, or `me` for Saved Messages). Rich Messages go to any chat the account can write to, including groups and channels it manages.
+- **Built-in agent guide**: the server sends usage instructions when a client connects, and [`skills/`](skills/) has ready-made agent skills that refer only to the tools, not to any local path.
 - HTTP transport with a **required bearer token**, plus a small file-exchange endpoint so agents on other machines can upload files to send and fetch downloaded ones.
 - Optional **incoming-message triggers**: run a command when a matching private message arrives.
 - No dependencies beyond Telethon and the Python standard library.
@@ -107,6 +108,8 @@ A local client can also use stdio: `venv/bin/python tg_mcp.py` (no token needed;
 | `telegram_scheduled` | List a chat's scheduled messages with send time and repeat period |
 | `telegram_unschedule` | Cancel scheduled messages, or send them now (dry-run unless `execute: true`) |
 | `telegram_transcribe` | Telegram's speech-to-text for a voice or video message |
+| `telegram_rich_send` | Send a Rich Message written in rich Markdown or HTML (dry-run unless `execute: true`) |
+| `telegram_rich_edit` | Replace the body of a Rich Message sent earlier (dry-run unless `execute: true`) |
 
 Targets: `@username`, `t.me/...` links (public `t.me/name/123`, private `t.me/c/ID/123`, forum topics), numeric ids, `me`. Invite links are never joined automatically.
 
@@ -136,6 +139,37 @@ Or pass `url` with a direct http(s) link and the server downloads it. Videos are
 | `protect` | The recipient cannot forward or save the message or file. |
 
 `telegram_scheduled` lists what is waiting; `telegram_unschedule` cancels it or sends it right away. Telethon 1.46 drops `noforwards` and the repeat period when sending files, so the client sets them on the raw request itself.
+
+### Rich Messages
+
+`telegram_rich_send` sends a native Telegram Rich Message: the body is rich Markdown (`markdown`) or rich HTML (`html`), and Telegram itself renders it. This is not the old `parse_mode` formatting, so there is nothing to escape.
+
+```markdown
+# Weekly report
+
+Revenue **+12%**, see the table.
+
+| Metric | Value |
+|:--|--:|
+| Leads | **42** |
+
+<details><summary>Details</summary>
+
+Collapsible text with *formatting*.
+
+</details>
+```
+
+Supported: headings, **bold**, *italic*, ~~strike~~, ==marked==, `code`, `||spoiler||`, links, lists, task lists, quotes, tables, code blocks, `$$formulas$$`, dividers, `<details>`, `<footer>`, media by URL (`![](https://...)`) and `<tg-collage>` / `<tg-slideshow>` galleries. Without `execute: true` the tool only checks the input. After sending it reads the message back and reports `verified` when Telegram stored it as a rich message; a receipt with the `random_id` is kept so a failed send can be retried without a duplicate. `telegram_rich_edit` replaces the body of an earlier rich message by `message_id`.
+
+### Agent skills
+
+When a client connects, the server returns `instructions` with the rules agents need: dry-run first, which tool for which job, one call at a time. For agents that use skills, [`skills/`](skills/) has two:
+
+- [`telegram-user`](skills/telegram-user/SKILL.md): reading, searching, exporting, downloading and sending through this server's tools.
+- [`telegram-rich-messages`](skills/telegram-rich-messages/SKILL.md): composing Rich Messages and sending them with `telegram_rich_send`.
+
+They name only the tools, never a path or a host, so they work with any agent and any install. Copy the folders into your agent's skills directory (for example `~/.claude/skills/`).
 
 ### Voice transcription
 
