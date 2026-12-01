@@ -92,6 +92,7 @@ Every element above rendered as a native block in Saved Messages: headings, all 
 
 ## Guardrails
 
-- **Length.** Telegram apps show about the first 8 000 characters of text and hide the rest behind «Show more» (`collapsed: true` in the answer); nothing is lost, and the tools read the whole text. Put the key point first. A 56 000-character post works; 120 000 characters are refused with `RICH_MESSAGE_MARKDOWN_INVALID`.
+- **Length.** Telegram apps show about the first 8 000 characters of text and hide the rest behind «Show more» (`collapsed: true` in the answer); nothing is lost, and the tools read the whole text. Put the key point first.
+- **Hard limit: 32 768 characters of text** (markup does not count). Longer posts are `rejected` with `RICH_MESSAGE_TEXT_TOO_LONG` (much longer ones with `RICH_MESSAGE_MARKDOWN_INVALID`); split them into several messages.
 - Media must be reachable by a public `https` URL: Telegram fetches it itself. To send a local file, use `telegram_send_file`.
 - Do not put secrets or private data from other chats into a post unless the user asked.
