@@ -1,6 +1,6 @@
 # telegram-user-mcp
 
-<p align="center"><img src="assets/preview.jpg" alt="One agent with many hands: search, history, send, schedule, protect, transcribe, export and Rich Messages" width="480"></p>
+<p align="center"><img src="assets/preview.jpg" alt="One agent with many hands: search, history, send, schedule, protect, transcribe, export and Rich Messages" width="100%"></p>
 
 An MCP server that lets AI agents work with **your own Telegram account** (not a bot): read and search chats, download attachments, and send text and files to private chats. Built on [Telethon](https://docs.telethon.dev/) (MTProto user API).
 
