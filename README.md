@@ -4,7 +4,7 @@
 
 An MCP server that lets AI agents work with **your own Telegram account** (not a bot): read and search chats, download attachments, and send text and files to private chats. Built on [Telethon](https://docs.telethon.dev/) (MTProto user API).
 
-- 16 tools: status, dialogs, global search, chat history (period and text filters), chat info, download, send text, send files (albums, captions, thumbnails, voice messages), **Rich Messages** (headings, tables, collapsible details, formulas, galleries), **scheduled and repeating messages**, **protection from forwarding**, **Telegram's own voice transcription**, and **full chat export** to JSON with all attachments, like Telegram Desktop's "Export chat history".
+- 17 tools: status, dialogs, global search, chat history (period and text filters), chat info, download, send text, send files (albums, captions, thumbnails, voice messages), **Rich Messages** (headings, tables, collapsible details, formulas, galleries), **scheduled and repeating messages**, **protection from forwarding**, **Telegram's own voice transcription**, and **full chat export** to JSON with all attachments, like Telegram Desktop's "Export chat history".
 - **Set up by your agent**: paste [one prompt](#set-up-with-an-ai-agent) into your coding agent and it installs, connects and checks everything; you only log in.
 - Sending is **dry-run by default**: without `execute: true` a tool only shows the resolved recipient and files.
 - Plain text and files go only to **private chats** (a user, or `me` for Saved Messages). Rich Messages go to any chat the account can write to, including groups and channels it manages.
@@ -233,6 +233,7 @@ In this mode files are exchanged by path: to send a file the agent copies it int
 | `telegram_transcribe` | Telegram's speech-to-text for a voice or video message |
 | `telegram_rich_send` | Send a Rich Message written in rich Markdown or HTML (dry-run unless `execute: true`) |
 | `telegram_rich_edit` | Replace the body of a Rich Message sent earlier (dry-run unless `execute: true`) |
+| `telegram_edit` | Edit the text of your own message, or the caption of its photo, video or file; the attachment stays (dry-run unless `execute: true`) |
 
 Targets: `@username`, `t.me/...` links (public `t.me/name/123`, private `t.me/c/ID/123`, forum topics), numeric ids, `me`. Invite links are never joined automatically.
 

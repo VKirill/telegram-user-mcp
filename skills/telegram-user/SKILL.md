@@ -25,6 +25,7 @@ Use it when the result needs data from the user's account or an action as the us
 | Plain text to a private chat | `telegram_post`: `**bold**`, `__italic__`, `~~strike~~`, `` `code` ``, `[text](url)`; a single `*` stays as is |
 | Files, albums, voice messages | `telegram_send_file`: put the file where its description says (upload to a remote server, or copy into the outbox folder of a local install) |
 | Formatted post: headings, tables, details | `telegram_rich_send`, `telegram_rich_edit`; compose with the `telegram-rich-messages` skill |
+| Fix a sent message | `telegram_edit`: its text, or the caption of its photo or file (the picture stays). Never `telegram_rich_edit` on a message with a picture or file: Telegram erases the caption |
 | Scheduled messages | `at` and `repeat` in `telegram_post` / `telegram_send_file`; `telegram_scheduled`, `telegram_unschedule` |
 
 Targets: `@username`, numeric id, `me` (Saved Messages), `t.me/...` links (public, private `t.me/c/...`, forum topics). Invite links are never joined.

@@ -263,8 +263,45 @@ def validate_rich_target(args):
     return entity
 
 
+def has_attachment(m):
+    """A photo, video or file (not a link preview): its text is a caption."""
+    media = getattr(m, "media", None)
+    return media is not None and not isinstance(media, types.MessageMediaWebPage)
+
+
+async def edit_text(client, args):
+    """Edit the text, or the caption of a photo/file, of one of the account's own messages."""
+    peer, _, _ = await resolve(client, args.target)
+    m = await client.get_messages(peer, ids=args.message_id)
+    if not m:
+        raise UserError('Message unavailable or deleted')
+    if not m.out:
+        raise UserError('Only messages sent by this account can be edited')
+    if getattr(m, 'rich_message', None) is not None:
+        raise UserError('This is a rich message: edit it with rich-edit')
+    kind = 'caption' if has_attachment(m) else 'text'
+    record = dict(operation='edit', message_id=m.id, chat_id=m.chat_id, edits=kind,
+                  attachment=media_kind(m) if kind == 'caption' else None,
+                  old_text=m.raw_text, new_chars=len(args.text))
+    if not args.execute:
+        emit(dict(record, dry_run=True,
+                  note='Nothing changed. Check the message, then repeat with execute: true (--execute on the command line).'))
+        return
+    result = await client.edit_message(peer, m.id, args.text, link_preview=False)
+    after = await client.get_messages(peer, ids=m.id)
+    record.update(status='verified' if after and after.raw_text.strip() else 'accepted_unverified',
+                  text=after.raw_text if after else None, attachment_kept=has_attachment(after) if kind == 'caption' else None)
+    emit(record)
+
+
 async def write_rich(client, args, content):
     peer, _, _ = await resolve(client, args.target)
+    if args.command == 'rich-edit':
+        old = await client.get_messages(peer, ids=args.message_id)
+        if has_attachment(old):
+            # Telegram accepts this edit but drops the caption and keeps only the picture.
+            raise UserError('This message has a photo or file. A rich message cannot replace its caption '
+                            '(Telegram would erase the caption): edit the caption with edit instead')
     if args.command == 'rich-send':
         request = functions.messages.SendMessageRequest(
             peer=peer, message='', rich_message=content,
@@ -896,6 +933,8 @@ async def run(args):
             raise UserError('Account is not authorized; complete login first')
         if content is not None:
             await write_rich(client, args, content)
+        elif args.command == 'edit':
+            await edit_text(client, args)
         elif send_plan is not None:
             await send_messages(client, args, *send_plan)
         elif args.command == 'scheduled':
@@ -1344,6 +1383,11 @@ def main():
             p.add_argument('--random-id', type=int, help='Reuse the receipt random_id only when retrying the same send')
         else:
             p.add_argument('--message-id', type=positive, required=True)
+    p = sub.add_parser('edit', help='Edit the text or caption of your own message; dry-run unless --execute')
+    p.add_argument('target', help='Chat: @username, ID or me')
+    p.add_argument('--message-id', type=positive, required=True)
+    p.add_argument('--text', required=True, help='New text; **bold**, __italic__, ~~strike~~, `code`, [text](url)')
+    p.add_argument('--execute', action='store_true')
     p = sub.add_parser('send', help='Send text and/or files to a private chat; dry-run unless --execute')
     p.add_argument('target', help='@username, user ID, or me (private chats only)')
     p.add_argument('--text', help='Message text, or caption of the first file')

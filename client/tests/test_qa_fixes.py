@@ -98,5 +98,44 @@ class SendStatus(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('warning', await self.send([77], True))
 
 
+
+class CaptionEdits(unittest.IsolatedAsyncioTestCase):
+    def photo_message(self, **kw):
+        base = dict(id=5, chat_id=-100, out=True, raw_text='old caption', rich_message=None,
+                    media=tg.types.MessageMediaPhoto(), gif=None, video_note=None, voice=None, sticker=None,
+                    video=None, audio=None, photo=True, document=None)
+        base.update(kw)
+        return SimpleNamespace(**base)
+
+    async def test_rich_edit_refuses_a_message_with_a_picture(self):
+        client = AsyncMock()
+        client.get_messages.return_value = self.photo_message()
+        args = SimpleNamespace(command='rich-edit', target='@chat', message_id=5)
+        with patch.object(tg, 'resolve', AsyncMock(return_value=('peer', None, None))):
+            with self.assertRaises(tg.UserError) as e:
+                await tg.write_rich(client, args, tg.types.InputRichMessageMarkdown('# x'))
+        self.assertIn('caption', str(e.exception))
+        client.assert_not_called()  # no edit request was sent
+
+    async def test_edit_caption_keeps_the_picture(self):
+        client = AsyncMock()
+        client.get_messages.side_effect = [self.photo_message(), self.photo_message(raw_text='new caption')]
+        args = SimpleNamespace(target='@chat', message_id=5, text='**new** caption', execute=True)
+        with patch.object(tg, 'resolve', AsyncMock(return_value=('peer', None, None))), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            await tg.edit_text(client, args)
+        result = json.loads(out.getvalue())
+        self.assertEqual((result['edits'], result['status'], result['attachment_kept']), ('caption', 'verified', True))
+        client.edit_message.assert_awaited_once_with('peer', 5, '**new** caption', link_preview=False)
+
+    async def test_edit_refuses_foreign_and_rich_messages(self):
+        for m in (self.photo_message(out=False), self.photo_message(media=None, rich_message=object())):
+            client = AsyncMock()
+            client.get_messages.return_value = m
+            with patch.object(tg, 'resolve', AsyncMock(return_value=('peer', None, None))), \
+                    self.assertRaises(tg.UserError):
+                await tg.edit_text(client, SimpleNamespace(target='@c', message_id=5, text='x', execute=True))
+            client.edit_message.assert_not_called()
+
 if __name__ == '__main__':
     unittest.main()
