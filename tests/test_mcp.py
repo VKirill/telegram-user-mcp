@@ -113,3 +113,23 @@ class ClientEnv(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LocalMode(unittest.TestCase):
+    def test_stdio_switches_files_to_local_paths(self):
+        import copy
+        saved = {n: copy.deepcopy(t["description"]) for n, t in tg_mcp.BY_NAME.items()}
+        try:
+            tg_mcp.use_local_files()
+            self.assertTrue(os.path.isdir(tg_mcp.OUTBOX))
+            send = tg_mcp.BY_NAME["telegram_send_file"]["description"]
+            self.assertIn("copy the file into the outbox folder " + tg_mcp.OUTBOX, send)
+            self.assertNotIn("curl", send + tg_mcp.BY_NAME["telegram_download"]["description"])
+            self.assertIn("Files (local install)", tg_mcp.handle({"method": "initialize", "id": 1})["result"]["instructions"])
+            line = json.dumps({"downloaded_to": os.path.join(tg_mcp.OUTBOX, "a.jpg")})
+            self.assertEqual(tg_mcp.with_download_urls(line), line)
+        finally:
+            tg_mcp.LOCAL = False
+            tg_mcp.INSTRUCTIONS = tg_mcp.INSTRUCTIONS_HTTP
+            for n, d in saved.items():
+                tg_mcp.BY_NAME[n]["description"] = d

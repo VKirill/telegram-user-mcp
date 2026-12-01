@@ -20,10 +20,10 @@ Use it when the result needs data from the user's account or an action as the us
 | Read a chat or a post | `telegram_history` (`limit`, `search`, `after`, `before`) |
 | Search everywhere | `telegram_search` (`only_private` to skip groups and channels) |
 | Whole chat with attachments | `telegram_export` → `telegram_export_status` (→ `telegram_export_cancel`) |
-| Attachments | `telegram_download`, also media inside rich messages; each file comes with a `download_url`, the last line counts them |
+| Attachments | `telegram_download`, also media inside rich messages; each file comes with a `download_url` (remote server) or a local `downloaded_to` path (local install); the last line counts them |
 | Voice or video note to text | `telegram_transcribe` (`transcribe: true` in `telegram_export` does it for a whole chat) |
 | Plain text to a private chat | `telegram_post`: `**bold**`, `__italic__`, `~~strike~~`, `` `code` ``, `[text](url)`; a single `*` stays as is |
-| Files, albums, voice messages | `telegram_send_file` (upload to the server first, as its description says) |
+| Files, albums, voice messages | `telegram_send_file`: put the file where its description says (upload to a remote server, or copy into the outbox folder of a local install) |
 | Formatted post: headings, tables, details | `telegram_rich_send`, `telegram_rich_edit`; compose with the `telegram-rich-messages` skill |
 | Scheduled messages | `at` and `repeat` in `telegram_post` / `telegram_send_file`; `telegram_scheduled`, `telegram_unschedule` |
 

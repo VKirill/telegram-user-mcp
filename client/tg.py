@@ -630,6 +630,21 @@ async def transcribe_message(client, peer, msg_id, wait=90):
         client.remove_event_handler(on_update)
 
 
+def load_credentials(keys=('TG_API_ID', 'TG_API_HASH', 'TG_PHONE')):
+    """credentials.env first; environment variables only fill what the file lacks.
+
+    So a TG_* variable left in the shell by another tool cannot silently replace the account
+    this install logged in with."""
+    saved = read_secret_file(PRIVATE / 'credentials.env')
+    values, sources = {}, {}
+    for key in keys:
+        if saved.get(key):
+            values[key], sources[key] = saved[key], 'file'
+        elif os.environ.get(key):
+            values[key], sources[key] = os.environ[key], 'environment'
+    return values, sources
+
+
 def read_secret_file(path):
     if path.exists():
         path.chmod(0o600)
@@ -649,7 +664,9 @@ def ask_credentials():
     import getpass
     path = PRIVATE / 'credentials.env'
     saved = read_secret_file(path)
-    values = {k: os.environ.get(k) or saved.get(k) for k in ('TG_API_ID', 'TG_API_HASH', 'TG_PHONE')}
+    # Only this install's own file counts here: TG_* variables in the environment are ignored,
+    # so login always saves what the owner typed.
+    values = {k: saved.get(k) for k in ('TG_API_ID', 'TG_API_HASH', 'TG_PHONE')}
     if all(values.values()):
         return
     print('Telegram API credentials: create an app at https://my.telegram.org/apps', file=sys.stderr)
@@ -812,10 +829,7 @@ async def run(args):
         if not sys.stdin.isatty():
             raise UserError('login asks for codes and passwords: run it yourself in a terminal, not through an agent')
         ask_credentials()
-    credentials = read_secret_file(PRIVATE / 'credentials.env')
-    for key in ('TG_API_ID', 'TG_API_HASH', 'TG_PHONE'):
-        if os.environ.get(key):
-            credentials[key] = os.environ[key]
+    credentials, sources = load_credentials()
     if not credentials.get('TG_API_ID') or not credentials.get('TG_API_HASH'):
         if args.command == 'status':
             emit(dict(authorized=False, credentials_configured=False))
@@ -825,6 +839,11 @@ async def run(args):
     api_hash = credentials['TG_API_HASH']
     if not api_id.isdigit() or not re.fullmatch(r'[0-9a-fA-F]{32}', api_hash):
         raise UserError('API ID must be numeric; API hash must contain exactly 32 hexadecimal characters')
+    if args.command == 'status' and not (PRIVATE / 'account.session').exists():
+        # Not logged in yet: answer without connecting, so no empty session is created.
+        emit(dict(authorized=False, credentials_configured=True,
+                  credentials_source=sorted(set(sources.values()))))
+        return
     client = Client(str(PRIVATE / 'account'), int(api_id), api_hash,
                             device_model=DEVICE_MODEL, app_version='1.0',
                             receive_updates=args.command == 'transcribe', flood_sleep_threshold=0,
@@ -835,6 +854,7 @@ async def run(args):
         if args.command == 'status':
             me = await client.get_me() if authorized else None
             emit(dict(authorized=authorized, credentials_configured=True,
+                      credentials_source=sorted(set(sources.values())),
                       user_id=me.id if me else None, username=me.username if me else None,
                       premium=bool(me.premium) if me else None))
             return
@@ -1172,10 +1192,7 @@ def memory_session():
 
 
 def api_credentials():
-    credentials = read_secret_file(PRIVATE / 'credentials.env')
-    for key in ('TG_API_ID', 'TG_API_HASH'):
-        if os.environ.get(key):
-            credentials[key] = os.environ[key]
+    credentials, _ = load_credentials(('TG_API_ID', 'TG_API_HASH'))
     api_id, api_hash = credentials.get('TG_API_ID') or '', credentials.get('TG_API_HASH') or ''
     if not api_id.isdigit() or not re.fullmatch(r'[0-9a-fA-F]{32}', api_hash):
         raise UserError('Configure TG_API_ID and TG_API_HASH in private/credentials.env (see README: Login)')

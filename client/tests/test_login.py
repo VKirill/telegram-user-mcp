@@ -64,5 +64,34 @@ class Login(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
 
+
+class Credentials(unittest.IsolatedAsyncioTestCase):
+    def test_file_wins_over_environment(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(tg, 'PRIVATE', Path(d)), \
+                patch.dict('os.environ', {'TG_API_ID': '999', 'TG_API_HASH': 'e' * 32, 'TG_PHONE': '+111'}, clear=True):
+            (Path(d) / 'credentials.env').write_text('TG_API_ID=123\nTG_PHONE=+79990000000\n')
+            values, sources = tg.load_credentials()
+            self.assertEqual(values, {'TG_API_ID': '123', 'TG_API_HASH': 'e' * 32, 'TG_PHONE': '+79990000000'})
+            self.assertEqual(sources, {'TG_API_ID': 'file', 'TG_API_HASH': 'environment', 'TG_PHONE': 'file'})
+
+    def test_login_ignores_environment(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(tg, 'PRIVATE', Path(d)), \
+                patch.dict('os.environ', {'TG_API_ID': '999', 'TG_API_HASH': 'e' * 32, 'TG_PHONE': '+111'}, clear=True), \
+                patch('builtins.input', side_effect=['123', '+79991234567']), \
+                patch('getpass.getpass', side_effect=['a' * 32]), contextlib.redirect_stderr(io.StringIO()):
+            tg.ask_credentials()
+            self.assertIn('TG_API_ID=123', (Path(d) / 'credentials.env').read_text())
+
+    async def test_status_before_login_stays_offline(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(tg, 'PRIVATE', Path(d)), \
+                patch.dict('os.environ', {}, clear=True), patch.object(tg, 'Client') as client, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            (Path(d) / 'credentials.env').write_text(f'TG_API_ID=123\nTG_API_HASH={"a" * 32}\n')
+            await tg.run(SimpleNamespace(command='status'))
+        client.assert_not_called()
+        self.assertIn('"authorized": false', out.getvalue())
+        self.assertIn('"credentials_source": ["file"]', out.getvalue())
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS LaunchAgent for the HTTP server (server mode). Replace INSTALL_DIR with the install
+  folder (absolute path), then:
+    cp telegram-user-mcp.plist ~/Library/LaunchAgents/telegram-user-mcp.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/telegram-user-mcp.plist
+    curl -s http://127.0.0.1:12020/health
+  Stop: launchctl bootout gui/$(id -u)/telegram-user-mcp
+  Token: INSTALL_DIR/private/mcp-token (folder mode 700, file 600).
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>telegram-user-mcp</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>INSTALL_DIR/venv/bin/python</string>
+    <string>INSTALL_DIR/tg_mcp_http.py</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>INSTALL_DIR</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>TG_ACCOUNT_DIR</key>
+    <string>main</string>
+    <!-- 127.0.0.1, or a private VPN address; never a public interface -->
+    <key>TG_MCP_HOST</key>
+    <string>127.0.0.1</string>
+    <key>TG_MCP_PORT</key>
+    <string>12020</string>
+    <key>TG_MCP_TOKEN_FILE</key>
+    <string>INSTALL_DIR/private/mcp-token</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>INSTALL_DIR/private/server.log</string>
+  <key>StandardErrorPath</key>
+  <string>INSTALL_DIR/private/server.log</string>
+</dict>
+</plist>
