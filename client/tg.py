@@ -30,7 +30,7 @@ MAX_ALBUM = 10
 REPEAT_PERIODS = {'daily': 86400, 'weekly': 7 * 86400, 'biweekly': 14 * 86400, 'monthly': 30 * 86400,
                   'quarterly': 91 * 86400, 'semiannual': 182 * 86400, 'yearly': 365 * 86400}
 WHEN_ONLINE = 0x7FFFFFFE  # special schedule date: deliver when the recipient comes online
-RICH_TEXT_LIMIT = 8192  # characters of rendered text Telegram keeps in one rich message (measured)
+RICH_TEXT_LIMIT = 8192  # characters Telegram apps show before "Show more" (measured)
 LOCK_WAIT = int(os.environ.get('TG_LOCK_WAIT', '60'))  # seconds a command queues for the account
 SEND_REQUESTS = ('SendMessageRequest', 'SendMediaRequest', 'SendMultiMediaRequest')
 
@@ -191,6 +191,24 @@ def rich_plain(node):
     return '\n'.join(t for t in parts if t)
 
 
+async def complete_rich(client, m, peer=None):
+    """A long rich message arrives cut (part=True; apps show "Show more"). Fetch the whole one."""
+    rich = getattr(m, 'rich_message', None)
+    if rich is None or not getattr(rich, 'part', False):
+        return m
+    try:
+        peer = peer or await m.get_input_chat()
+        result = await client(functions.messages.GetRichMessageRequest(peer=peer, id=m.id))
+    except errors.FloodWaitError:
+        raise
+    except Exception:
+        return m  # keep the cut version; part stays True in the record
+    for full in getattr(result, 'messages', []):
+        if full.id == m.id and getattr(full, 'rich_message', None) is not None:
+            m.rich_message = full.rich_message
+    return m
+
+
 def rich_text(rich):
     return rich_plain([b.to_dict() for b in rich.blocks]) if rich is not None else ''
 
@@ -291,20 +309,18 @@ async def write_rich(client, args, content):
         checks = []
         for message_id in ids:
             m = await client.get_messages(peer, ids=message_id)
+            collapsed = bool(getattr(getattr(m, 'rich_message', None), 'part', False))
+            await complete_rich(client, m, peer)
             rich = getattr(m, 'rich_message', None)
             checks.append(dict(message_id=message_id, chat_id=m.chat_id, sender_id=m.sender_id,
                                via_bot_id=m.via_bot_id, rich_message=rich is not None,
-                               partial=bool(getattr(rich, 'part', False)),
-                               text_chars=len(rich_text(rich)) if rich else 0,
+                               collapsed=collapsed or None, text_chars=len(rich_text(rich)) if rich else 0,
                                block_types=[type(b).__name__ for b in rich.blocks] if rich else []))
-        status = 'verified' if checks and all(c['rich_message'] for c in checks) else 'accepted_unverified'
-        if any(c['partial'] for c in checks):
-            # Telegram keeps about 8192 characters of text and silently drops the rest.
-            status = 'partial'
-            record['warning'] = (f'Telegram kept only the first {sum(c["text_chars"] for c in checks)} characters '
-                                 f'and dropped the rest (limit about {RICH_TEXT_LIMIT} characters of text). '
-                                 'Shorten the message and fix it with rich-edit, or split it into several messages.')
-        record.update(status=status, messages=checks)
+        verified = checks and all(c['rich_message'] for c in checks)
+        if any(c['collapsed'] for c in checks):
+            record['note'] = (f'Long message: Telegram apps show about the first {RICH_TEXT_LIMIT} characters '
+                              'and the rest behind "Show more"')
+        record.update(status='verified' if verified else 'accepted_unverified', messages=checks)
     except Exception as exc:
         record.update(status='accepted_unverified', verification_error=type(exc).__name__)
     receipt.write_text(json.dumps(record, ensure_ascii=False, indent=2))
@@ -830,6 +846,7 @@ async def run(args):
             inspected = downloaded = 0
             async for m in selected_messages(client, args):
                 inspected += 1
+                await complete_rich(client, m)
                 record = message_record(m)
                 if out:
                     if m.file:
@@ -1134,6 +1151,7 @@ async def run_export(args):
                 break
             if args.before and m.date >= args.before:
                 break
+            await complete_rich(client, m, peer)
             kind = media_kind(m)
             record = export_record(m, kind)
             if kind in kinds and m.file:

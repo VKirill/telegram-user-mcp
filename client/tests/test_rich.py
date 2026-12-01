@@ -54,21 +54,32 @@ class Rich(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(tg.UserError):
                 tg.validate_rich_target(self.args(target=target))
 
-    async def test_truncated_message_is_reported(self):
+    async def test_long_message_is_read_in_full(self):
+        heading = tg.types.PageBlockHeading1(text=tg.types.TextPlain('Title'))
+        body = tg.types.PageBlockParagraph(text=tg.types.TextPlain('word ' * 2000))
+        full = SimpleNamespace(id=42, rich_message=tg.types.RichMessage(
+            blocks=[heading, body], photos=[], documents=[]))
+
+        async def call(request):
+            if isinstance(request, tg.functions.messages.GetRichMessageRequest):
+                self.assertEqual(request.id, 42)
+                return SimpleNamespace(messages=[full])
+            return tg.types.Updates(updates=[tg.types.UpdateMessageID(id=42, random_id=123456)],
+                                    users=[], chats=[], date=None, seq=1)
+
         with tempfile.TemporaryDirectory() as d, patch.object(tg, 'PRIVATE', Path(d)):
-            response = tg.types.Updates(updates=[tg.types.UpdateMessageID(id=42, random_id=123456)],
-                                        users=[], chats=[], date=None, seq=1)
-            client = AsyncMock(return_value=response)
+            client = AsyncMock(side_effect=call)
             client.get_input_entity.return_value = tg.types.InputPeerSelf()
-            heading = tg.types.PageBlockHeading1(text=tg.types.TextPlain('Title'))
             client.get_messages.return_value = SimpleNamespace(
-                chat_id=1, sender_id=1, via_bot_id=None,
+                id=42, chat_id=1, sender_id=1, via_bot_id=None,
                 rich_message=tg.types.RichMessage(blocks=[heading], photos=[], documents=[], part=True))
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 await tg.write_rich(client, self.args(), tg.types.InputRichMessageMarkdown('# Title'))
             result = json.loads(out.getvalue())
-            self.assertEqual(result['status'], 'partial')
-            self.assertIn('first 5 characters', result['warning'])
+            self.assertEqual(result['status'], 'verified')
+            self.assertTrue(result['messages'][0]['collapsed'])
+            self.assertEqual(result['messages'][0]['text_chars'], len('Title\n' + 'word ' * 2000))
+            self.assertIn('Show more', result['note'])
 
     async def test_native_send_and_edit_readback(self):
         for command in ('rich-send', 'rich-edit'):

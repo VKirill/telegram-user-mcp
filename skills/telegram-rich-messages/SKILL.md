@@ -19,7 +19,7 @@ Sending uses the `telegram_rich_send` and `telegram_rich_edit` tools of the tele
 6. Fix a sent post with `telegram_rich_edit` (`message_id` from the send result) instead of sending a new one.
 7. Report `status`, `message_ids` and the chat. `verified` means Telegram stored it as a rich message.
 
-Statuses: `verified` is done. `partial` means Telegram dropped the end of a too long text. `rejected` means Telegram refused it with an error code and nothing was sent: fix the body and send again. `failed_or_unknown` means the connection broke and the result is unknown: check the chat first, and retry only with the same `random_id` from the answer, so Telegram returns the existing message instead of a duplicate.
+Statuses: `verified` is done. `rejected` means Telegram refused it with an error code and nothing was sent: fix the body and send again. `failed_or_unknown` means the connection broke and the result is unknown: check the chat first, and retry only with the same `random_id` from the answer, so Telegram returns the existing message instead of a duplicate.
 
 ## Tool arguments
 
@@ -92,6 +92,6 @@ Every element above rendered as a native block in Saved Messages: headings, all 
 
 ## Guardrails
 
-- **Length: about 8 000 characters of text per message** (8 155 were kept, 8 255 were not; markup does not count). Beyond that Telegram silently keeps only what fits and the tool answers `partial` with a warning. Split long reports into several messages, or shorten and fix with `telegram_rich_edit`. A huge body (120 000 characters) is refused outright with `RICH_MESSAGE_MARKDOWN_INVALID`.
+- **Length.** Telegram apps show about the first 8 000 characters of text and hide the rest behind «Show more» (`collapsed: true` in the answer); nothing is lost, and the tools read the whole text. Put the key point first. A 56 000-character post works; 120 000 characters are refused with `RICH_MESSAGE_MARKDOWN_INVALID`.
 - Media must be reachable by a public `https` URL: Telegram fetches it itself. To send a local file, use `telegram_send_file`.
 - Do not put secrets or private data from other chats into a post unless the user asked.
