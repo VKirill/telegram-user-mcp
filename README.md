@@ -26,7 +26,7 @@ Each tool call runs `client/tg.py` in a separate process that takes an exclusive
 
 ## Install
 
-Python 3.10+.
+Python 3.11+.
 
 ```sh
 git clone https://github.com/VKirill/telegram-user-mcp /opt/telegram-user-mcp
