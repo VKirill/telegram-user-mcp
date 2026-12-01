@@ -20,7 +20,8 @@ class Tools(unittest.TestCase):
     def test_tool_names(self):
         names = {t["name"] for t in tg_mcp.tool_list()}
         self.assertEqual(names, {"telegram_status", "telegram_dialogs", "telegram_search", "telegram_history",
-                                 "telegram_info", "telegram_download", "telegram_post", "telegram_send_file"})
+                                 "telegram_info", "telegram_download", "telegram_post", "telegram_send_file",
+                                 "telegram_export", "telegram_export_status", "telegram_export_cancel"})
 
     def test_history_passes_period_and_search(self):
         self.assertEqual(argv("telegram_history", target="@x", limit=5, search="договор",

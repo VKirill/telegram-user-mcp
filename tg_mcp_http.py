@@ -70,17 +70,32 @@ def purge_outbox(now=None):
         return
     now = now or time.time()
     base = outbox_base()
+    # A chat export that is still being written keeps progress.json fresh: leave it whole,
+    # even if its first attachments are already older than the TTL.
+    active = []
+    exports = base / "exports"
+    if exports.is_dir():
+        for job in exports.iterdir():
+            try:
+                if now - (job / "progress.json").stat().st_mtime <= TTL_SECONDS:
+                    active.append(job)
+            except OSError:
+                pass
     for root, dirs, files in os.walk(base, topdown=False):
+        here = Path(root)
+        if any(here == job or job in here.parents for job in active):
+            continue
         for name in files:
-            p = Path(root) / name
+            p = here / name
             try:
                 if now - p.lstat().st_mtime > TTL_SECONDS:
                     p.unlink()
             except OSError:
                 pass
-        if Path(root) != base:
+        if here != base:
             try:
-                os.rmdir(root)  # empty ones only
+                if now - here.stat().st_mtime > TTL_SECONDS:
+                    os.rmdir(here)  # empty and old only: a fresh job folder may still be filling up
             except OSError:
                 pass
 

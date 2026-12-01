@@ -17,7 +17,9 @@ Configuration (environment):
 """
 import json
 import os
+import re
 import secrets
+import signal
 import subprocess
 import sys
 import time
@@ -211,6 +213,175 @@ TOOLS = [
     },
 ]
 
+# --- background chat export --------------------------------------------------
+EXPORTS_DIR = os.path.join(OUTBOX, "exports")
+JOB_RE = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{6}")
+
+
+def _job_dir(job):
+    if not job or not JOB_RE.fullmatch(str(job)):
+        return None
+    path = os.path.join(EXPORTS_DIR, job)
+    return path if os.path.isdir(path) else None
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+    except (OSError, TypeError, ValueError):
+        return False
+    cmdline = f"/proc/{int(pid)}/cmdline"
+    if os.path.exists(cmdline):  # Linux: make sure the pid is still our exporter
+        with open(cmdline, "rb") as f:
+            return b"export" in f.read()
+    return True
+
+
+def _job_state(job_dir):
+    try:
+        with open(os.path.join(job_dir, "progress.json")) as f:
+            state = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        state = {"job": os.path.basename(job_dir), "status": "starting"}
+    if state.get("status") in ("starting", "running", "archiving") and not _pid_alive(state.get("pid")):
+        state["status"] = "interrupted"
+        state["note"] = "The exporter stopped without finishing (server restart or crash). Start a new export."
+    rel = os.path.relpath(job_dir, OUTBOX)
+    for key in ("result", "archive", "files_dir"):
+        if state.get(key):
+            state[key + "_url"] = f"{FILES_URL}/{rel}/{state[key]}"
+    state.pop("pid", None)
+    return state
+
+
+def start_export(a):
+    target = a["target"]
+    job = time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3)
+    job_dir = os.path.join(EXPORTS_DIR, job)
+    os.makedirs(job_dir, mode=0o700, exist_ok=True)
+    media = a.get("media", "all")
+    if isinstance(media, list):
+        media = ",".join(media) or "none"
+    argv = ["export", target, "--job-dir", job_dir, "--media", str(media)]
+    if a.get("max_file_mb"):
+        argv += ["--max-file-mb", str(int(a["max_file_mb"]))]
+    if a.get("after"):
+        argv += ["--after", a["after"]]
+    if a.get("before"):
+        argv += ["--before", a["before"]]
+    if a.get("archive") is False:
+        argv.append("--no-archive")
+    if a.get("keep_files"):
+        argv.append("--keep-files")
+    with open(os.path.join(job_dir, "export.log"), "ab") as log:
+        proc = subprocess.Popen([PYTHON, SCRIPT] + argv, stdout=log, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL, env=client_env(), start_new_session=True)
+    # Catch quick failures (bad target, not logged in) so the caller sees them at once.
+    for _ in range(16):
+        if proc.poll() is not None:
+            break
+        state = _job_state(job_dir)
+        if state.get("status") == "running":
+            break
+        time.sleep(0.5)
+    if proc.poll() not in (None, 0):
+        state = _job_state(job_dir)
+        try:
+            with open(os.path.join(job_dir, "export.log")) as f:
+                tail = f.read()[-1000:].strip()
+        except OSError:
+            tail = ""
+        return json.dumps({"job": job, "status": "failed", "error": state.get("error") or tail}, ensure_ascii=False)
+    state = _job_state(job_dir)
+    state.update(job=job, next="Call telegram_export_status with this job to follow progress; "
+                               "when status is done, download archive_url or result_url.")
+    return json.dumps(state, ensure_ascii=False, default=str)
+
+
+def export_status(a):
+    job = a.get("job")
+    if job:
+        job_dir = _job_dir(job)
+        if not job_dir:
+            return json.dumps({"error": f"No export job {job}"})
+        return json.dumps(_job_state(job_dir), ensure_ascii=False, default=str)
+    jobs = []
+    if os.path.isdir(EXPORTS_DIR):
+        for name in sorted(os.listdir(EXPORTS_DIR), reverse=True)[:20]:
+            job_dir = _job_dir(name)
+            if job_dir:
+                s = _job_state(job_dir)
+                jobs.append({k: s.get(k) for k in ("job", "status", "chat", "messages", "files", "bytes",
+                                                   "started_at", "finished_at", "archive_url", "result_url")})
+    return json.dumps({"jobs": jobs}, ensure_ascii=False, default=str)
+
+
+def cancel_export(a):
+    job_dir = _job_dir(a.get("job"))
+    if not job_dir:
+        return json.dumps({"error": f"No export job {a.get('job')}"})
+    try:
+        with open(os.path.join(job_dir, "progress.json")) as f:
+            pid = json.load(f).get("pid")
+    except (OSError, json.JSONDecodeError):
+        pid = None
+    if not pid or not _pid_alive(pid):
+        return json.dumps({"job": a["job"], "status": _job_state(job_dir).get("status"), "note": "not running"})
+    os.kill(int(pid), signal.SIGTERM)
+    return json.dumps({"job": a["job"], "status": "cancelling",
+                       "note": "The exporter stops after the current message; result.json stays valid."})
+
+
+EXPORT_TOOLS = [
+    {
+        "name": "telegram_export",
+        "description": "Export a whole chat in the background, like Telegram Desktop's 'Export chat history': "
+                       "every message (oldest first) into one result.json plus attachments, packed into export.zip. "
+                       "Returns a job id at once; follow it with telegram_export_status and download archive_url "
+                       "(curl -fsS -H \"Authorization: Bearer $TOKEN\" -o export.zip <archive_url>; " + TOKEN_HINT + "). "
+                       "Other Telegram tools keep working meanwhile. Big chats with media can take hours; "
+                       "the server deletes exports after a few days.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Chat: @username, t.me chat link, numeric id, or me"},
+                "media": {"type": "string",
+                          "description": "Attachments to save: all (default), none, or a comma list of "
+                                         "photo,video,gif,video_note,voice,audio,sticker,document"},
+                "max_file_mb": {"type": "integer", "description": "Skip attachments larger than this many MB"},
+                "after": {"type": "string", "description": "Only from this date, ISO (no offset = UTC)"},
+                "before": {"type": "string", "description": "Only before this date, ISO"},
+                "archive": {"type": "boolean", "description": "false: no export.zip, take files one by one"},
+                "keep_files": {"type": "boolean", "description": "true: keep files/ next to export.zip"},
+            },
+            "required": ["target"],
+        },
+        "handler": start_export,
+    },
+    {
+        "name": "telegram_export_status",
+        "description": "Progress of a chat export (messages, files, bytes, status: running, archiving, done, "
+                       "failed, cancelled, interrupted) and, when done, archive_url and result_url. "
+                       "Without job: the latest exports.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"job": {"type": "string", "description": "Job id from telegram_export"}},
+        },
+        "handler": export_status,
+    },
+    {
+        "name": "telegram_export_cancel",
+        "description": "Stop a running chat export. What was exported so far stays in result.json.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"job": {"type": "string"}},
+            "required": ["job"],
+        },
+        "handler": cancel_export,
+    },
+]
+TOOLS.extend(EXPORT_TOOLS)
+
 BY_NAME = {t["name"]: t for t in TOOLS}
 
 
@@ -243,6 +414,8 @@ def call_tool(name, args):
     if tool is None:
         return None
     try:
+        if "handler" in tool:
+            return tool["handler"](args or {})
         argv = tool["argv"](args or {})
     except KeyError as e:
         return f"Missing required parameter: {e}"

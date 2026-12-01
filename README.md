@@ -2,7 +2,7 @@
 
 An MCP server that lets AI agents work with **your own Telegram account** (not a bot): read and search chats, download attachments, and send text and files to private chats. Built on [Telethon](https://docs.telethon.dev/) (MTProto user API).
 
-- 8 tools: status, dialogs, global search, chat history (period and text filters), chat info, download, send text, send files (albums, captions, thumbnails).
+- 11 tools: status, dialogs, global search, chat history (period and text filters), chat info, download, send text, send files (albums, captions, thumbnails), and **full chat export** to JSON with all attachments, like Telegram Desktop's "Export chat history".
 - Sending is **dry-run by default**: without `execute: true` a tool only shows the resolved recipient and files.
 - Sending is limited to **private chats** (a user, or `me` for Saved Messages).
 - HTTP transport with a **required bearer token**, plus a small file-exchange endpoint so agents on other machines can upload files to send and fetch downloaded ones.
@@ -101,6 +101,9 @@ A local client can also use stdio: `venv/bin/python tg_mcp.py` (no token needed;
 | `telegram_download` | Attachments of a post (with `album`) or a chat's latest messages; returns `download_url` per file |
 | `telegram_post` | Send text to a private chat (dry-run unless `execute: true`) |
 | `telegram_send_file` | Send up to 10 files to a private chat as one album, with caption and thumbnail (dry-run unless `execute: true`) |
+| `telegram_export` | Export a whole chat in the background: `result.json` with every message plus attachments, packed into `export.zip` |
+| `telegram_export_status` | Progress of an export and, when done, `archive_url` / `result_url`; without `job` lists recent exports |
+| `telegram_export_cancel` | Stop a running export; what was exported so far stays valid |
 
 Targets: `@username`, `t.me/...` links (public `t.me/name/123`, private `t.me/c/ID/123`, forum topics), numeric ids, `me`. Invite links are never joined automatically.
 
@@ -129,6 +132,50 @@ curl -fsS -H "Authorization: Bearer $TOKEN" -X DELETE http://127.0.0.1:12020/fil
 ```
 
 File endpoint rules: upload names are `[A-Za-z0-9._-]`, up to 150 characters, no folders; an existing file is kept unless `?overwrite=1`; up to 2000 MB per file; files older than `TG_OUTBOX_TTL_HOURS` (72) are deleted automatically.
+
+### Exporting a whole chat
+
+`telegram_export` saves every message of a chat, oldest first, into one `result.json` and its attachments into `files/<kind>/`, then packs both into `export.zip`. It runs in the background on its own connection (an in-memory copy of the session), so other tools keep working, and it survives the 10-minute call limits of MCP gateways.
+
+```json
+{"name": "telegram_export", "arguments": {"target": "@some_channel", "media": "all", "max_file_mb": 500}}
+{"name": "telegram_export_status", "arguments": {"job": "20261201-120000-a1b2c3"}}
+```
+
+```sh
+curl -fsS -H "Authorization: Bearer $TOKEN" -o export.zip "<archive_url>"
+```
+
+| Option | Meaning |
+|---|---|
+| `media` | `all` (default), `none` (text only), or a comma list: `photo,video,gif,video_note,voice,audio,sticker,document` |
+| `max_file_mb` | Skip larger attachments (recorded as `"skipped": "too_large"`) |
+| `after`, `before` | Limit to a period (ISO dates; no offset = UTC) |
+| `archive: false` | No zip; fetch `result.json` and files one by one from `files_dir_url` |
+| `keep_files: true` | Keep `files/` next to the zip |
+
+`result.json` layout:
+
+```json
+{
+  "format": "telegram-user-mcp/export-1",
+  "chat": {"id": -1001234567890, "title": "Some channel", "username": "some_channel", "type": "Channel"},
+  "exported_at": "2026-12-01 12:00:00+00:00",
+  "filters": {"after": null, "before": null, "media": ["photo", "video"], "max_file_mb": 500, "topic_id": null},
+  "messages": [
+    {"id": 1, "date": "2024-03-01 09:00:00+00:00", "sender_id": -1001234567890, "sender": "Some channel",
+     "text": "Hello", "views": 1200, "media_type": "photo",
+     "entities": [{"type": "Url", "offset": 0, "length": 5, "url": null}],
+     "file": {"size": 183422, "mime_type": "image/jpeg", "path": "files/photo/1_photo.jpg"}}
+  ],
+  "summary": {"messages": 1, "files": 1, "bytes": 183422, "files_skipped": 0, "file_errors": 0,
+              "status": "done", "error": null, "complete": true}
+}
+```
+
+The file is written as a stream, so even a cancelled or failed export leaves valid JSON (`summary.complete` is `false`). A failed attachment is recorded as `"error"` and the export goes on. Flood waits up to 15 minutes are slept through automatically. Exports are deleted with the rest of the outbox after `TG_OUTBOX_TTL_HOURS`; a running export is never purged. Restarting the server stops a running export (status `interrupted`): start a new one.
+
+From the command line: `venv/bin/python client/tg.py export @some_channel --job-dir /tmp/export --media none`.
 
 ## Triggers
 

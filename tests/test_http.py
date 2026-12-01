@@ -53,7 +53,7 @@ class HTTP(unittest.TestCase):
     def test_mcp_tools_list(self):
         status, data = self.req("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}))
         self.assertEqual(status, 200)
-        self.assertEqual(len(json.loads(data)["result"]["tools"]), 8)
+        self.assertEqual(len(json.loads(data)["result"]["tools"]), 11)
         status, _ = self.req("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}))
         self.assertEqual(status, 202)
 
@@ -90,12 +90,33 @@ class HTTP(unittest.TestCase):
         old.write_bytes(b"1")
         fresh = base / "fresh.bin"
         fresh.write_bytes(b"2")
+        empty_old = base / "downloads" / "stale"
+        empty_old.mkdir()
+        empty_new = base / "downloads" / "just-created"
+        empty_new.mkdir()
         past = time.time() - srv.TTL_SECONDS - 10
         os.utime(old, (past, past))
+        os.utime(empty_old, (past, past))
         srv.purge_outbox()
         self.assertFalse(old.exists())
-        self.assertFalse(old.parent.exists())
+        self.assertFalse(empty_old.exists())
+        self.assertTrue(empty_new.exists())  # a new job folder may still be filling up
         self.assertTrue(fresh.exists())
+
+    def test_purge_keeps_running_export(self):
+        base = srv.outbox_base()
+        job = base / "exports" / "20260101-000000-abcdef"
+        (job / "files" / "photo").mkdir(parents=True)
+        early = job / "files" / "photo" / "1_a.jpg"
+        early.write_bytes(b"x")
+        (job / "progress.json").write_text("{}")
+        past = time.time() - srv.TTL_SECONDS - 10
+        os.utime(early, (past, past))
+        srv.purge_outbox()
+        self.assertTrue(early.exists())
+        os.utime(job / "progress.json", (past, past))
+        srv.purge_outbox()
+        self.assertFalse(early.exists())
 
 
 if __name__ == "__main__":
