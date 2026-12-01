@@ -1,4 +1,4 @@
 telethon==1.46.0
-python-dotenv==1.2.3
-cryptg==0.6.0
+python-dotenv==1.2.4
+cryptg==0.6.1
 hachoir==3.4.0

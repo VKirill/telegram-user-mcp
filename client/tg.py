@@ -528,6 +528,282 @@ async def run(args):
         await client.disconnect()
 
 
+# ---------------------------------------------------------------------------
+# Full chat export (like Telegram Desktop "Export chat history"): every message
+# into one streaming result.json, attachments into files/, optional zip.
+# Runs on an in-memory copy of the session (same auth key, same host), so it does
+# not hold client.lock for hours and other commands keep working meanwhile.
+
+EXPORT_FORMAT = 'telegram-user-mcp/export-1'
+MEDIA_KINDS = ('photo', 'video', 'gif', 'video_note', 'voice', 'audio', 'sticker', 'document')
+_cancelled = False
+
+
+def media_kind(m):
+    media = m.media
+    if media is None:
+        return None
+    if isinstance(media, types.MessageMediaWebPage):
+        return 'webpage'
+    for kind in ('gif', 'video_note', 'voice', 'sticker', 'video', 'audio', 'photo'):
+        if getattr(m, kind, None):
+            return kind
+    if m.document:
+        return 'document'
+    return type(media).__name__.replace('MessageMedia', '').lower() or 'other'
+
+
+def media_filter(value):
+    value = (value or 'all').strip().lower()
+    if value == 'all':
+        return set(MEDIA_KINDS)
+    if value == 'none':
+        return set()
+    kinds = {k.strip() for k in value.split(',') if k.strip()}
+    unknown = kinds - set(MEDIA_KINDS)
+    if unknown:
+        raise argparse.ArgumentTypeError(f'Unknown media kinds: {", ".join(sorted(unknown))}; use all, none or {", ".join(MEDIA_KINDS)}')
+    return kinds
+
+
+def safe_name(name, fallback):
+    name = re.sub(r'[^\w.\-]+', '_', name or '', flags=re.UNICODE).strip('._')[-120:]
+    return name or fallback
+
+
+def export_record(m, kind):
+    f = m.file
+    fwd = m.fwd_from
+    record = dict(
+        id=m.id, date=m.date, edit_date=m.edit_date, sender_id=m.sender_id,
+        sender=utils.get_display_name(m.sender) or None if m.sender else None,
+        text=m.raw_text or '', reply_to_msg_id=m.reply_to_msg_id, grouped_id=m.grouped_id,
+        views=m.views, forwards=m.forwards, media_type=kind,
+        action=type(m.action).__name__.replace('MessageAction', '') if m.action else None,
+        entities=[dict(type=type(e).__name__.replace('MessageEntity', ''), offset=e.offset,
+                       length=e.length, url=getattr(e, 'url', None)) for e in (m.entities or [])] or None,
+        fwd_from=None if not fwd else dict(
+            date=fwd.date, from_id=utils.get_peer_id(fwd.from_id) if fwd.from_id else None,
+            from_name=fwd.from_name),
+        file=None if not f or kind == 'webpage' else dict(
+            name=f.name, size=f.size, mime_type=f.mime_type,
+            duration=getattr(f, 'duration', None), path=None))
+    return {k: v for k, v in record.items() if v not in (None, [], '') or k in ('id', 'date', 'text')}
+
+
+class ExportJob:
+    """result.json is written as a stream: a crash or cancel still leaves valid JSON."""
+
+    def __init__(self, job_dir):
+        self.dir = Path(job_dir)
+        self.dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.files = self.dir / 'files'
+        self.progress_path = self.dir / 'progress.json'
+        self.state = dict(job=self.dir.name, status='starting', pid=os.getpid(),
+                          started_at=datetime.now(timezone.utc), messages=0, files=0, bytes=0,
+                          files_skipped=0, file_errors=0, last_message_date=None)
+        self._out = None
+        self._count = 0
+        self._last_save = 0.0
+
+    def save(self, force=False, **changes):
+        import time
+        self.state.update(changes)
+        now = time.monotonic()
+        if not force and now - self._last_save < 2:
+            return
+        self._last_save = now
+        self.state['updated_at'] = datetime.now(timezone.utc)
+        tmp = self.progress_path.with_suffix('.tmp')
+        tmp.write_text(json.dumps(self.state, ensure_ascii=False, default=str, indent=2))
+        os.replace(tmp, self.progress_path)
+
+    def open(self, header):
+        self._out = (self.dir / 'result.json').open('w', encoding='utf-8')
+        self._out.write('{\n')
+        for key, value in header.items():
+            self._out.write(f'"{key}": {json.dumps(value, ensure_ascii=False, default=str)},\n')
+        self._out.write('"messages": [\n')
+
+    def add(self, record):
+        self._out.write((',\n' if self._count else '') + json.dumps(record, ensure_ascii=False, default=str))
+        self._count += 1
+
+    def close(self, summary):
+        if self._out:
+            self._out.write('\n],\n"summary": ' + json.dumps(summary, ensure_ascii=False, default=str) + '\n}\n')
+            self._out.close()
+            self._out = None
+
+
+async def export_file(client, m, kind, job, args):
+    """Download one attachment into files/<kind>/; errors are recorded, not fatal."""
+    f = m.file
+    if args.max_file_mb and f.size and f.size > args.max_file_mb * 1024 * 1024:
+        job.state['files_skipped'] += 1
+        return dict(skipped='too_large')
+    folder = job.files / kind
+    folder.mkdir(parents=True, exist_ok=True)
+    ext = f.ext if f.ext and re.fullmatch(r'\.[a-zA-Z0-9]{1,12}', f.ext) else ''
+    name = f'{m.id}_' + safe_name(f.name, f'{kind}{ext}')
+    if ext and not Path(name).suffix:  # keep the sender's own extension when there is one
+        name += ext
+    target = folder / name
+    partial = target.with_name(target.name + '.partial')
+    try:
+        result = await client.download_media(m, file=str(partial))
+    except errors.FloodWaitError:
+        raise
+    except Exception as exc:
+        partial.unlink(missing_ok=True)
+        job.state['file_errors'] += 1
+        return dict(error=type(exc).__name__)
+    if not result:
+        job.state['file_errors'] += 1
+        return dict(error='no_file')
+    os.replace(result, target)
+    size = target.stat().st_size
+    job.state['files'] += 1
+    job.state['bytes'] += size
+    return dict(path=str(target.relative_to(job.dir)), size=size)
+
+
+def archive_export(job, keep_files):
+    import shutil
+    import zipfile
+    archive = job.dir / 'export.zip'
+    partial = job.dir / 'export.zip.partial'
+    with zipfile.ZipFile(partial, 'w', allowZip64=True) as z:
+        z.write(job.dir / 'result.json', 'result.json', compress_type=zipfile.ZIP_DEFLATED)
+        if job.files.exists():
+            for path in sorted(job.files.rglob('*')):
+                if path.is_file():
+                    z.write(path, str(path.relative_to(job.dir)), compress_type=zipfile.ZIP_STORED)
+    os.replace(partial, archive)
+    if not keep_files and job.files.exists():
+        shutil.rmtree(job.files)
+    return archive
+
+
+def memory_session():
+    """Copy the auth key into memory, waiting for a running command to finish writing it."""
+    import sqlite3
+    from telethon.crypto import AuthKey
+    from telethon.sessions import MemorySession
+    session_file = PRIVATE / 'account.session'
+    if not session_file.exists():
+        raise UserError('Account is not authorized; complete login first')
+    with (PRIVATE / 'client.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        db = sqlite3.connect(f'file:{session_file}?mode=ro', uri=True)
+        try:
+            dc, addr, port, key = db.execute('select dc_id, server_address, port, auth_key from sessions').fetchone()
+        finally:
+            db.close()
+    s = MemorySession()
+    s.set_dc(dc, addr, port)
+    s.auth_key = AuthKey(key)
+    return s
+
+
+def api_credentials():
+    credentials = read_secret_file(PRIVATE / 'credentials.env')
+    for key in ('TG_API_ID', 'TG_API_HASH'):
+        if os.environ.get(key):
+            credentials[key] = os.environ[key]
+    api_id, api_hash = credentials.get('TG_API_ID') or '', credentials.get('TG_API_HASH') or ''
+    if not api_id.isdigit() or not re.fullmatch(r'[0-9a-fA-F]{32}', api_hash):
+        raise UserError('Configure TG_API_ID and TG_API_HASH in private/credentials.env (see README: Login)')
+    return int(api_id), api_hash
+
+
+async def run_export(args):
+    import signal
+
+    def cancel(*_):
+        global _cancelled
+        _cancelled = True
+
+    signal.signal(signal.SIGTERM, cancel)
+    job = ExportJob(args.job_dir)
+    job.save(force=True)
+    kinds = args.media
+    try:
+        api_id, api_hash = api_credentials()
+        client = TelegramClient(memory_session(), api_id, api_hash,
+                                device_model=DEVICE_MODEL, app_version='1.0',
+                                receive_updates=False, flood_sleep_threshold=900,
+                                request_retries=5, connection_retries=10, auto_reconnect=True)
+        await client.connect()
+    except Exception as exc:
+        job.save(force=True, status='failed', error=str(exc) if isinstance(exc, UserError) else type(exc).__name__,
+                 finished_at=datetime.now(timezone.utc))
+        raise
+    status, error = 'running', None
+    try:
+        if not await client.is_user_authorized():
+            raise UserError('Account is not authorized; complete login first')
+        peer, message_id, topic = await resolve(client, args.target)
+        if message_id and not topic:
+            raise UserError('Export takes a chat, not a message link')
+        entity = await client.get_entity(peer)
+        chat = dict(id=utils.get_peer_id(entity), title=utils.get_display_name(entity) or None,
+                    username=getattr(entity, 'username', None), type=type(entity).__name__)
+        filters = dict(after=args.after, before=args.before, media=sorted(kinds),
+                       max_file_mb=args.max_file_mb, topic_id=topic)
+        job.open(dict(format=EXPORT_FORMAT, chat=chat, exported_at=datetime.now(timezone.utc), filters=filters))
+        job.save(force=True, status='running', chat=chat, filters=filters)
+        kwargs = dict(reverse=True)
+        if args.after:
+            kwargs['offset_date'] = args.after
+        if topic:
+            kwargs['reply_to'] = topic
+        async for m in client.iter_messages(peer, **kwargs):
+            if _cancelled:
+                status = 'cancelled'
+                break
+            if args.before and m.date >= args.before:
+                break
+            kind = media_kind(m)
+            record = export_record(m, kind)
+            if kind in kinds and m.file:
+                record['file'].update(await export_file(client, m, kind, job, args))
+            job.add(record)
+            job.state['messages'] += 1
+            job.state['last_message_date'] = m.date
+            job.save()
+        else:
+            status = 'done'
+        if status == 'running':  # stopped by --before
+            status = 'done'
+    except errors.FloodWaitError as exc:
+        status, error = 'failed', f'FloodWaitError: retry after {exc.seconds} s'
+    except UserError as exc:
+        status, error = 'failed', str(exc)
+    except Exception as exc:
+        status, error = 'failed', type(exc).__name__
+    finally:
+        await client.disconnect()
+    summary = {k: job.state[k] for k in ('messages', 'files', 'bytes', 'files_skipped', 'file_errors')}
+    summary.update(status=status, error=error, complete=status == 'done')
+    job.close(summary)
+    archive = None
+    if status == 'done' and args.archive:
+        job.save(force=True, status='archiving')
+        try:
+            archive = archive_export(job, args.keep_files)
+        except OSError as exc:
+            status, error = 'failed', f'archive: {type(exc).__name__}'
+    result = job.dir / 'result.json'
+    job.save(force=True, status=status, error=error, finished_at=datetime.now(timezone.utc),
+             result=str(result.relative_to(job.dir)) if result.exists() else None,
+             archive=str(archive.relative_to(job.dir)) if archive else None,
+             files_dir='files' if job.files.exists() else None)
+    emit(job.state)
+    if status == 'failed':
+        raise UserError(error or 'Export failed')
+
+
 def date_arg(value):
     try:
         result = datetime.fromisoformat(value.replace('Z', '+00:00'))
@@ -574,6 +850,16 @@ def main():
     p.add_argument('--silent', action='store_true')
     p.add_argument('--delete-after', action='store_true', help='Remove sent outbox files after success')
     p.add_argument('--execute', action='store_true', help='Perform the authorized send')
+    p = sub.add_parser('export', help='Export a whole chat: result.json + attachments (+ zip)')
+    p.add_argument('target', help='@username, t.me chat link, chat ID, or me')
+    p.add_argument('--job-dir', required=True, help='Folder for result.json, files/, progress.json, export.zip')
+    p.add_argument('--media', type=media_filter, default=media_filter('all'),
+                   help='all (default), none, or a comma list: ' + ','.join(MEDIA_KINDS))
+    p.add_argument('--max-file-mb', type=positive, help='Skip attachments larger than this')
+    p.add_argument('--after', type=date_arg, help='Inclusive; bare dates use UTC')
+    p.add_argument('--before', type=date_arg, help='Exclusive; bare dates use UTC')
+    p.add_argument('--no-archive', dest='archive', action='store_false', help='Do not build export.zip')
+    p.add_argument('--keep-files', action='store_true', help='Keep files/ next to export.zip')
     p = sub.add_parser('search', help='Search messages across every chat at once')
     p.add_argument('query')
     p.add_argument('--limit', type=positive, default=50, help='Maximum matches returned')
@@ -597,6 +883,9 @@ def main():
     PRIVATE.mkdir(mode=0o700, exist_ok=True)
     PRIVATE.chmod(0o700)
     try:
+        if args.command == 'export':
+            asyncio.run(run_export(args))
+            return 0
         with (PRIVATE / 'client.lock').open('a') as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
