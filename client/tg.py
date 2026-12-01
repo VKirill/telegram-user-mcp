@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 from dotenv import dotenv_values
-from telethon import TelegramClient, errors, utils
+from telethon import TelegramClient, errors, events, utils
 from telethon.tl import functions, types
 
 ROOT = Path(__file__).resolve().parent
@@ -26,6 +26,54 @@ STACK = ROOT.parent.parent if ROOT.parent.name == 'accounts' else PRIVATE.parent
 OUTBOX = Path(os.environ.get('TG_OUTBOX') or (STACK / 'outbox'))
 MAX_FILE_BYTES = 2000 * 1024 * 1024  # Telegram limit for non-Premium accounts
 MAX_ALBUM = 10
+# Repeat periods Telegram accepts for scheduled messages (Premium only; one message, not an album).
+REPEAT_PERIODS = {'daily': 86400, 'weekly': 7 * 86400, 'biweekly': 14 * 86400, 'monthly': 30 * 86400,
+                  'quarterly': 91 * 86400, 'semiannual': 182 * 86400, 'yearly': 365 * 86400}
+WHEN_ONLINE = 0x7FFFFFFE  # special schedule date: deliver when the recipient comes online
+SEND_REQUESTS = ('SendMessageRequest', 'SendMediaRequest', 'SendMultiMediaRequest')
+
+
+class Client(TelegramClient):
+    """TelegramClient that can add fields to outgoing send requests.
+
+    Telethon 1.46 send_file() drops noforwards and schedule_repeat_period, so they are
+    set on the raw request right before it is serialized.
+    """
+    send_overrides = None
+
+    async def __call__(self, request, ordered=False, flood_sleep_threshold=None):
+        if self.send_overrides and type(request).__name__ in SEND_REQUESTS:
+            for key, value in self.send_overrides.items():
+                if hasattr(request, key):
+                    setattr(request, key, value)
+        return await super().__call__(request, ordered, flood_sleep_threshold)
+
+
+def schedule_arg(value):
+    """'online', '+30m' / '+2h' / '+3d', or an ISO date/time (no offset = UTC)."""
+    from datetime import timedelta
+    value = value.strip()
+    if value.lower() == 'online':
+        return WHEN_ONLINE
+    m = re.fullmatch(r'\+(\d+)\s*([mhd])', value.lower())
+    if m:
+        amount, unit = int(m.group(1)), m.group(2)
+        at = datetime.now(timezone.utc) + timedelta(**{dict(m='minutes', h='hours', d='days')[unit]: amount})
+    else:
+        try:
+            at = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        except ValueError:
+            raise argparse.ArgumentTypeError('Use online, +30m, +2h, +3d, or an ISO time like 2026-12-24T09:00:00+03:00')
+        at = at.replace(tzinfo=timezone.utc) if at.tzinfo is None else at.astimezone(timezone.utc)
+    if at <= datetime.now(timezone.utc) + timedelta(seconds=30):
+        raise argparse.ArgumentTypeError('The send time must be at least 30 seconds in the future')
+    if at > datetime.now(timezone.utc) + timedelta(days=365):
+        raise argparse.ArgumentTypeError('Telegram schedules at most about a year ahead')
+    return at
+
+
+def schedule_label(at):
+    return None if at is None else 'when the recipient is online' if at == WHEN_ONLINE else at.isoformat()
 
 
 class UserError(Exception):
@@ -241,9 +289,16 @@ def validate_send(args):
         raise UserError(f'At most {MAX_ALBUM} files per send (one album)')
     if args.thumb and count != 1:
         raise UserError('--thumb works only with exactly one file')
+    if getattr(args, 'voice', False) and count != 1:
+        raise UserError('--voice works only with exactly one audio file')
     thumb = outbox_file(args.thumb) if args.thumb else None
     if not count and not (args.text or '').strip():
         raise UserError('Nothing to send: pass --text and/or files')
+    if getattr(args, 'repeat', None):
+        if getattr(args, 'at', None) in (None, WHEN_ONLINE):
+            raise UserError('--repeat needs --at with the first send time')
+        if count > 1:
+            raise UserError('Telegram repeats only a single message, not an album')
     return files, thumb
 
 
@@ -261,6 +316,7 @@ async def send_messages(client, args, files, thumb):
     if not args.execute:
         emit(dict(operation='send', dry_run=True, recipient=who, files=planned,
                   text_chars=len(text), thumb=thumb.name if thumb else None,
+                  scheduled_for=schedule_label(args.at), repeat=args.repeat, protect=args.protect,
                   note='Nothing was sent. Check the recipient, then repeat with --execute.'))
         return
     import shutil
@@ -276,25 +332,35 @@ async def send_messages(client, args, files, thumb):
     record = dict(operation='send', recipient=who, status='pending',
                   files=[dict(name=f.name, size=f.stat().st_size) for f in files], text_chars=len(text))
     receipt.write_text(json.dumps(record, ensure_ascii=False))
+    overrides = {}
+    if args.protect:
+        overrides['noforwards'] = True
+    if args.repeat:
+        overrides['schedule_repeat_period'] = REPEAT_PERIODS[args.repeat]
+    client.send_overrides = overrides
+    schedule = args.at
+    record.update(scheduled_for=schedule_label(schedule), repeat=args.repeat, protect=args.protect)
     try:
         if not files:
-            result = await client.send_message(peer, text, silent=args.silent or None)
+            result = await client.send_message(peer, text, silent=args.silent or None, schedule=schedule)
         elif len(files) == 1:
             result = await client.send_file(
                 peer, str(files[0]), caption=text or None, force_document=args.as_document,
                 supports_streaming=not args.as_document, thumb=str(thumb) if thumb else None,
-                silent=args.silent or None)
+                voice_note=bool(getattr(args, 'voice', False)), silent=args.silent or None, schedule=schedule)
         else:
             result = await client.send_file(
                 peer, [str(f) for f in files], caption=[text] + [''] * (len(files) - 1),
                 force_document=args.as_document, supports_streaming=not args.as_document,
-                silent=args.silent or None)
+                silent=args.silent or None, schedule=schedule)
     except Exception as exc:
         record.update(status='failed_or_unknown', error=type(exc).__name__)
         receipt.write_text(json.dumps(record, ensure_ascii=False))
         emit(dict(operation='send', status='failed_or_unknown', receipt=str(receipt),
                   retry_note='Check the chat before retrying: the message may have been delivered'))
         raise
+    finally:
+        client.send_overrides = None
     sent = result if isinstance(result, list) else [result]
     record.update(status='accepted', message_ids=[m.id for m in sent])
     receipt.write_text(json.dumps(record, ensure_ascii=False))
@@ -302,11 +368,13 @@ async def send_messages(client, args, files, thumb):
     for m in sent:
         f = m.file
         checks.append(dict(message_id=m.id, chat_id=m.chat_id, date=m.date,
-                           kind='video' if m.video else 'gif' if m.gif else 'photo' if m.photo
+                           kind='voice' if m.voice else 'video' if m.video else 'gif' if m.gif else 'photo' if m.photo
                            else 'document' if m.document else 'text',
                            file=None if not f else dict(name=f.name, size=f.size, mime_type=f.mime_type,
-                                                        duration=getattr(f, 'duration', None))))
-    record.update(status='verified', messages=checks)
+                                                        duration=getattr(f, 'duration', None)),
+                           protected=bool(getattr(m, 'noforwards', False)) or None,
+                           repeat_seconds=getattr(m, 'schedule_repeat_period', None)))
+    record.update(status='scheduled' if schedule else 'verified', messages=checks)
     removed = []
     if fetched:
         shutil.rmtree(fetched.parent, ignore_errors=True)
@@ -321,6 +389,123 @@ async def send_messages(client, args, files, thumb):
     record['removed_from_outbox'] = removed
     receipt.write_text(json.dumps(record, ensure_ascii=False, default=str, indent=2))
     emit(dict(record, receipt=str(receipt)))
+
+
+
+# ---------------------------------------------------------------------------
+# Scheduled messages and voice transcription.
+
+def scheduled_record(m):
+    r = message_record(m)
+    r['scheduled_for'] = schedule_label(WHEN_ONLINE if m.date and m.date.timestamp() >= WHEN_ONLINE else m.date)
+    r['repeat_seconds'] = getattr(m, 'schedule_repeat_period', None)
+    r['protected'] = bool(getattr(m, 'noforwards', False))
+    return r
+
+
+async def private_peer(client, target):
+    peer, message_id, topic = await resolve(client, target)
+    if message_id or topic:
+        raise UserError('Use a chat target (@username, ID or me), not a message link')
+    entity = await client.get_entity(peer)
+    if not isinstance(entity, types.User):
+        raise UserError('Scheduled-message changes are limited to private chats (a user or me)')
+    return peer
+
+
+async def list_scheduled(client, args):
+    peer, _, _ = await resolve(client, args.target)
+    result = await client(functions.messages.GetScheduledHistoryRequest(peer=peer, hash=0))
+    messages = sorted(getattr(result, 'messages', []), key=lambda m: m.date)
+    for raw in messages:
+        emit(scheduled_record(_wrap(client, raw, result)))
+    emit(dict(scheduled=len(messages)))
+
+
+def _wrap(client, raw, result):
+    """Give a raw TL message the Telethon helpers (file, chat_id) used by message_record."""
+    entities = {utils.get_peer_id(x): x for x in list(getattr(result, 'users', [])) + list(getattr(result, 'chats', []))}
+    raw._finish_init(client, entities, None)
+    return raw
+
+
+async def change_scheduled(client, args):
+    peer = await private_peer(client, args.target)
+    result = await client(functions.messages.GetScheduledHistoryRequest(peer=peer, hash=0))
+    found = {m.id: m for m in getattr(result, 'messages', [])}
+    missing = [i for i in args.id if i not in found]
+    if missing:
+        raise UserError(f'No scheduled messages with ids {missing} in this chat')
+    action = 'send_now' if args.send_now else 'cancel'
+    targets = [scheduled_record(_wrap(client, found[i], result)) for i in args.id]
+    if not args.execute:
+        emit(dict(operation=action, dry_run=True, messages=targets,
+                  note='Nothing changed. Check the messages, then repeat with --execute.'))
+        return
+    request = (functions.messages.SendScheduledMessagesRequest if args.send_now
+               else functions.messages.DeleteScheduledMessagesRequest)(peer=peer, id=list(args.id))
+    await client(request)
+    left = await client(functions.messages.GetScheduledHistoryRequest(peer=peer, hash=0))
+    still = sorted(set(args.id) & {m.id for m in getattr(left, 'messages', [])})
+    emit(dict(operation=action, status='done' if not still else 'partial', messages=targets,
+              still_scheduled=still))
+
+
+def rpc_code(exc):
+    """Telegram's error code, e.g. PREMIUM_ACCOUNT_REQUIRED.
+
+    Telethon keeps the real code in .message only for errors it has no class for;
+    known errors get a class named after the code and a generic .message.
+    """
+    from telethon.errors import rpcbaseerrors
+    if type(exc).__module__ == rpcbaseerrors.__name__:
+        return exc.message
+    name = type(exc).__name__
+    name = name[:-5] if name.endswith('Error') else name
+    return re.sub(r'(?<!^)(?=[A-Z])', '_', name).upper()
+
+
+async def transcribe_message(client, peer, msg_id, wait=90):
+    """Telegram's own speech-to-text for a voice or video message.
+
+    Without Premium Telegram allows a few short transcriptions per week; the result shows
+    how many remain. A pending transcription is finished through an update, so the client
+    must receive updates while waiting.
+    """
+    loop = asyncio.get_running_loop()
+    done = loop.create_future()
+    state = {}
+
+    async def on_update(update):
+        if (isinstance(update, types.UpdateTranscribedAudio) and update.msg_id == msg_id
+                and update.transcription_id == state.get('id', update.transcription_id)
+                and not update.pending and not done.done()):
+            done.set_result(update.text)
+
+    client.add_event_handler(on_update, events.Raw)
+    try:
+        try:
+            r = await client(functions.messages.TranscribeAudioRequest(peer=peer, msg_id=msg_id))
+        except errors.RPCError as exc:
+            hints = {'PREMIUM_ACCOUNT_REQUIRED': 'needs Telegram Premium or the weekly free quota is used up',
+                     'MSG_VOICE_MISSING': 'the message is not a voice or video message',
+                     'MSG_VOICE_TOO_LONG': 'the recording is too long to transcribe',
+                     'TRANSCRIPTION_FAILED': 'Telegram could not transcribe this recording'}
+            code = rpc_code(exc)
+            raise UserError(f'{code}: {hints.get(code, "Telegram refused the transcription")}')
+        state['id'] = r.transcription_id
+        text, pending = r.text, bool(r.pending)
+        if pending:
+            try:
+                text, pending = await asyncio.wait_for(done, wait), False
+            except asyncio.TimeoutError:
+                pass
+        return dict(message_id=msg_id, text=text, pending=pending,
+                    trial_remains=r.trial_remains_num,
+                    trial_resets_at=datetime.fromtimestamp(r.trial_remains_until_date, timezone.utc)
+                    if r.trial_remains_until_date else None)
+    finally:
+        client.remove_event_handler(on_update)
 
 
 def read_secret_file(path):
@@ -433,9 +618,9 @@ async def run(args):
     api_hash = credentials['TG_API_HASH']
     if not api_id.isdigit() or not re.fullmatch(r'[0-9a-fA-F]{32}', api_hash):
         raise UserError('API ID must be numeric; API hash must contain exactly 32 hexadecimal characters')
-    client = TelegramClient(str(PRIVATE / 'account'), int(api_id), api_hash,
+    client = Client(str(PRIVATE / 'account'), int(api_id), api_hash,
                             device_model=DEVICE_MODEL, app_version='1.0',
-                            receive_updates=False, flood_sleep_threshold=0,
+                            receive_updates=args.command == 'transcribe', flood_sleep_threshold=0,
                             request_retries=2, connection_retries=2)
     await client.connect()
     try:
@@ -443,7 +628,8 @@ async def run(args):
         if args.command == 'status':
             me = await client.get_me() if authorized else None
             emit(dict(authorized=authorized, credentials_configured=True,
-                      user_id=me.id if me else None, username=me.username if me else None))
+                      user_id=me.id if me else None, username=me.username if me else None,
+                      premium=bool(me.premium) if me else None))
             return
         if args.command in ('login-start', 'login-code', 'login-password'):
             pending = PRIVATE / 'pending.json'
@@ -482,6 +668,13 @@ async def run(args):
             await write_rich(client, args, content)
         elif send_plan is not None:
             await send_messages(client, args, *send_plan)
+        elif args.command == 'scheduled':
+            await list_scheduled(client, args)
+        elif args.command == 'unschedule':
+            await change_scheduled(client, args)
+        elif args.command == 'transcribe':
+            peer, _, _ = await resolve(client, args.target)
+            emit(await transcribe_message(client, peer, args.message_id, args.wait))
         elif args.command == 'dialogs':
             async for d in client.iter_dialogs(limit=args.limit):
                 emit(dict(id=d.id, title=d.name, username=getattr(d.entity, 'username', None),
@@ -730,9 +923,9 @@ async def run_export(args):
     kinds = args.media
     try:
         api_id, api_hash = api_credentials()
-        client = TelegramClient(memory_session(), api_id, api_hash,
+        client = Client(memory_session(), api_id, api_hash,
                                 device_model=DEVICE_MODEL, app_version='1.0',
-                                receive_updates=False, flood_sleep_threshold=900,
+                                receive_updates=bool(args.transcribe), flood_sleep_threshold=900,
                                 request_retries=5, connection_retries=10, auto_reconnect=True)
         await client.connect()
     except Exception as exc:
@@ -768,6 +961,17 @@ async def run_export(args):
             record = export_record(m, kind)
             if kind in kinds and m.file:
                 record['file'].update(await export_file(client, m, kind, job, args))
+            if args.transcribe and kind in ('voice', 'video_note') and not job.state.get('transcription_stopped'):
+                try:
+                    t = await transcribe_message(client, peer, m.id, wait=60)
+                    record['transcription'] = t['text'] if not t['pending'] else None
+                    job.state['transcribed'] = job.state.get('transcribed', 0) + (0 if t['pending'] else 1)
+                    if t['trial_remains'] == 0:
+                        job.state['transcription_stopped'] = 'free weekly quota used up'
+                except UserError as exc:
+                    record['transcription_error'] = str(exc)
+                    if str(exc).startswith('PREMIUM_ACCOUNT_REQUIRED'):
+                        job.state['transcription_stopped'] = str(exc)
             job.add(record)
             job.state['messages'] += 1
             job.state['last_message_date'] = m.date
@@ -785,6 +989,9 @@ async def run_export(args):
     finally:
         await client.disconnect()
     summary = {k: job.state[k] for k in ('messages', 'files', 'bytes', 'files_skipped', 'file_errors')}
+    if args.transcribe:
+        summary.update(transcribed=job.state.get('transcribed', 0),
+                       transcription_stopped=job.state.get('transcription_stopped'))
     summary.update(status=status, error=error, complete=status == 'done')
     job.close(summary)
     archive = None
@@ -847,9 +1054,24 @@ def main():
     p.add_argument('--url', help='http(s) URL to fetch into the outbox and send')
     p.add_argument('--thumb', help='Preview image inside the outbox (single file only)')
     p.add_argument('--as-document', action='store_true', help='Send as a file instead of media')
+    p.add_argument('--voice', action='store_true', help='Send one audio file as a voice message (OGG/Opus works best)')
     p.add_argument('--silent', action='store_true')
     p.add_argument('--delete-after', action='store_true', help='Remove sent outbox files after success')
+    p.add_argument('--at', type=schedule_arg, help='Schedule: online, +30m, +2h, +3d, or ISO time')
+    p.add_argument('--repeat', choices=sorted(REPEAT_PERIODS), help='Re-send on this period (Premium; needs --at)')
+    p.add_argument('--protect', action='store_true', help='Forbid forwarding and saving')
     p.add_argument('--execute', action='store_true', help='Perform the authorized send')
+    p = sub.add_parser('scheduled', help='List scheduled messages of a chat')
+    p.add_argument('target', help='@username, chat ID, or me')
+    p = sub.add_parser('unschedule', help='Cancel (or send now) scheduled messages; dry-run unless --execute')
+    p.add_argument('target', help='@username, user ID, or me (private chats only)')
+    p.add_argument('--id', type=positive, action='append', required=True, help='Scheduled message id; repeatable')
+    p.add_argument('--send-now', action='store_true', help='Send them now instead of cancelling')
+    p.add_argument('--execute', action='store_true')
+    p = sub.add_parser('transcribe', help="Telegram's speech-to-text for a voice or video message")
+    p.add_argument('target', help='Chat: @username, chat ID, link, or me')
+    p.add_argument('--message-id', type=positive, required=True)
+    p.add_argument('--wait', type=positive, default=90, help='Seconds to wait for a pending transcription')
     p = sub.add_parser('export', help='Export a whole chat: result.json + attachments (+ zip)')
     p.add_argument('target', help='@username, t.me chat link, chat ID, or me')
     p.add_argument('--job-dir', required=True, help='Folder for result.json, files/, progress.json, export.zip')
@@ -860,6 +1082,7 @@ def main():
     p.add_argument('--before', type=date_arg, help='Exclusive; bare dates use UTC')
     p.add_argument('--no-archive', dest='archive', action='store_false', help='Do not build export.zip')
     p.add_argument('--keep-files', action='store_true', help='Keep files/ next to export.zip')
+    p.add_argument('--transcribe', action='store_true', help="Add Telegram's transcription of voice and video messages")
     p = sub.add_parser('search', help='Search messages across every chat at once')
     p.add_argument('query')
     p.add_argument('--limit', type=positive, default=50, help='Maximum matches returned')
@@ -895,6 +1118,10 @@ def main():
     except errors.FloodWaitError as e:
         emit(dict(error='FloodWaitError', retry_after_seconds=e.seconds))
         return 2
+    except errors.RPCError as e:
+        # Telegram error codes (e.g. PREMIUM_ACCOUNT_REQUIRED) carry no request data.
+        emit(dict(error=rpc_code(e), detail='Telegram refused the request'))
+        return 1
     except (UserError, ValueError, OSError) as e:
         # Only our explicitly authored validation messages are safe to display.
         emit(dict(error=type(e).__name__, detail=str(e) if isinstance(e, UserError) else 'Invalid input, local file or network operation failed'))

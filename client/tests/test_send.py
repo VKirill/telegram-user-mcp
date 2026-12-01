@@ -43,7 +43,7 @@ class Outbox(unittest.TestCase):
         (self.box / 'empty.txt').write_bytes(b'')
         cases = [args(file=['empty.txt']), args(), args(text='  '), args(file=['a.mp4'] * 11),
                  args(file=['a.mp4', 'a.mp4'], thumb='thumb.jpg'), args(url='file:///etc/passwd'),
-                 args(target='https://t.me/x/5', text='hi')]
+                 args(target='https://t.me/x/5', text='hi'), args(file=['a.mp4', 'a.mp4'], voice=True)]
         for a in cases:
             with self.subTest(a=a):
                 with self.assertRaises(tg.UserError):
