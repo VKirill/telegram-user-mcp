@@ -161,7 +161,8 @@ TOOLS = [
     },
     {
         "name": "telegram_post",
-        "description": "Send a text message to a private chat (a user, or me for Saved Messages). "
+        "description": "Send a text message to a private chat (a user, or me for Saved Messages), now or "
+                       "scheduled (at), optionally repeating (repeat) or protected from forwarding (protect). "
                        "Without execute=true nothing is sent: it shows the recipient to check first.",
         "inputSchema": {
             "type": "object",
@@ -169,12 +170,20 @@ TOOLS = [
                 "target": {"type": "string", "description": "@username, user id, or me"},
                 "text": {"type": "string"},
                 "silent": {"type": "boolean", "description": "true: no notification sound"},
+                "at": {"type": "string", "description": "Schedule instead of sending now: online (when the recipient "
+                                                     "comes online), +30m, +2h, +3d, or ISO time like 2026-12-24T09:00:00+03:00"},
+                "repeat": {"type": "string", "enum": ["daily", "weekly", "biweekly", "monthly", "quarterly", "semiannual", "yearly"],
+                           "description": "Re-send on this period after the first time (needs at; Telegram Premium; not for albums)"},
+                "protect": {"type": "boolean", "description": "true: the recipient cannot forward or save it"},
                 "execute": {"type": "boolean", "description": "true: really send"},
             },
             "required": ["target", "text"],
         },
         "argv": lambda a: ["send", a["target"], "--text", a["text"]]
         + (["--silent"] if a.get("silent") else [])
+        + (["--at", a["at"]] if a.get("at") else [])
+        + (["--repeat", a["repeat"]] if a.get("repeat") else [])
+        + (["--protect"] if a.get("protect") else [])
         + (["--execute"] if a.get("execute") else []),
         "timeout": 120,
     },
@@ -182,7 +191,8 @@ TOOLS = [
         "name": "telegram_send_file",
         "description": "Send files (video, photo, documents) to a private chat as the account owner. "
                        + UPLOAD_HOWTO + " "
-                       "Up to 10 files per call (one album), up to 2000 MB each. "
+                       "Up to 10 files per call (one album), up to 2000 MB each. Can be scheduled (at) and "
+                       "protected from forwarding (protect). "
                        "Without execute=true nothing is sent: it shows the recipient and files to check first.",
         "inputSchema": {
             "type": "object",
@@ -194,8 +204,14 @@ TOOLS = [
                 "caption": {"type": "string", "description": "Caption of the first file"},
                 "thumb": {"type": "string", "description": "Preview image from the outbox (single file only)"},
                 "as_document": {"type": "boolean", "description": "true: send as a plain file, no player or preview"},
+                "voice": {"type": "boolean", "description": "true: send one audio file as a voice message (OGG/Opus works best)"},
                 "silent": {"type": "boolean", "description": "true: no notification sound"},
                 "delete_after": {"type": "boolean", "description": "true: delete the files from the outbox after sending"},
+                "at": {"type": "string", "description": "Schedule instead of sending now: online (when the recipient "
+                                                     "comes online), +30m, +2h, +3d, or ISO time like 2026-12-24T09:00:00+03:00"},
+                "repeat": {"type": "string", "enum": ["daily", "weekly", "biweekly", "monthly", "quarterly", "semiannual", "yearly"],
+                           "description": "Re-send on this period after the first time (needs at; Telegram Premium; not for albums)"},
+                "protect": {"type": "boolean", "description": "true: the recipient cannot forward or save it"},
                 "execute": {"type": "boolean", "description": "true: really send"},
             },
             "required": ["target"],
@@ -206,12 +222,65 @@ TOOLS = [
         + (["--text", a["caption"]] if a.get("caption") else [])
         + (["--thumb", a["thumb"]] if a.get("thumb") else [])
         + (["--as-document"] if a.get("as_document") else [])
+        + (["--voice"] if a.get("voice") else [])
         + (["--silent"] if a.get("silent") else [])
         + (["--delete-after"] if a.get("delete_after") else [])
+        + (["--at", a["at"]] if a.get("at") else [])
+        + (["--repeat", a["repeat"]] if a.get("repeat") else [])
+        + (["--protect"] if a.get("protect") else [])
         + (["--execute"] if a.get("execute") else []),
         "timeout": 1500,
     },
 ]
+
+MORE_TOOLS = [
+    {
+        "name": "telegram_scheduled",
+        "description": "List the scheduled (not yet sent) messages in a chat, with send time, repeat period and ids.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"target": {"type": "string", "description": "@username, chat id, or me"}},
+            "required": ["target"],
+        },
+        "argv": lambda a: ["scheduled", a["target"]],
+    },
+    {
+        "name": "telegram_unschedule",
+        "description": "Cancel scheduled messages in a private chat, or send them right now (send_now). "
+                       "Without execute=true nothing changes: it shows which messages would be affected.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "@username, user id, or me"},
+                "ids": {"type": "array", "items": {"type": "integer"}, "description": "Ids from telegram_scheduled"},
+                "send_now": {"type": "boolean", "description": "true: send now instead of cancelling"},
+                "execute": {"type": "boolean", "description": "true: really do it"},
+            },
+            "required": ["target", "ids"],
+        },
+        "argv": lambda a: ["unschedule", a["target"]]
+        + [x for i in a["ids"] for x in ("--id", str(int(i)))]
+        + (["--send-now"] if a.get("send_now") else [])
+        + (["--execute"] if a.get("execute") else []),
+    },
+    {
+        "name": "telegram_transcribe",
+        "description": "Turn a voice or video message into text with Telegram's own speech recognition. "
+                       "Without Telegram Premium only a few short recordings per week; the answer shows how many remain.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Chat with the message: @username, id, link, or me"},
+                "message_id": {"type": "integer"},
+            },
+            "required": ["target", "message_id"],
+        },
+        "argv": lambda a: ["transcribe", a["target"], "--message-id", str(int(a["message_id"]))],
+        "timeout": 150,
+    },
+]
+TOOLS.extend(MORE_TOOLS)
+
 
 # --- background chat export --------------------------------------------------
 EXPORTS_DIR = os.path.join(OUTBOX, "exports")
@@ -273,6 +342,8 @@ def start_export(a):
         argv.append("--no-archive")
     if a.get("keep_files"):
         argv.append("--keep-files")
+    if a.get("transcribe"):
+        argv.append("--transcribe")
     with open(os.path.join(job_dir, "export.log"), "ab") as log:
         proc = subprocess.Popen([PYTHON, SCRIPT] + argv, stdout=log, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL, env=client_env(), start_new_session=True)
@@ -353,6 +424,9 @@ EXPORT_TOOLS = [
                 "before": {"type": "string", "description": "Only before this date, ISO"},
                 "archive": {"type": "boolean", "description": "false: no export.zip, take files one by one"},
                 "keep_files": {"type": "boolean", "description": "true: keep files/ next to export.zip"},
+                "transcribe": {"type": "boolean",
+                               "description": "true: add Telegram's transcription of voice and video messages "
+                                              "(Premium; without it stops after the free weekly quota)"},
             },
             "required": ["target"],
         },

@@ -2,7 +2,7 @@
 
 An MCP server that lets AI agents work with **your own Telegram account** (not a bot): read and search chats, download attachments, and send text and files to private chats. Built on [Telethon](https://docs.telethon.dev/) (MTProto user API).
 
-- 11 tools: status, dialogs, global search, chat history (period and text filters), chat info, download, send text, send files (albums, captions, thumbnails), and **full chat export** to JSON with all attachments, like Telegram Desktop's "Export chat history".
+- 14 tools: status, dialogs, global search, chat history (period and text filters), chat info, download, send text, send files (albums, captions, thumbnails, voice messages), **scheduled and repeating messages**, **protection from forwarding**, **Telegram's own voice transcription**, and **full chat export** to JSON with all attachments, like Telegram Desktop's "Export chat history".
 - Sending is **dry-run by default**: without `execute: true` a tool only shows the resolved recipient and files.
 - Sending is limited to **private chats** (a user, or `me` for Saved Messages).
 - HTTP transport with a **required bearer token**, plus a small file-exchange endpoint so agents on other machines can upload files to send and fetch downloaded ones.
@@ -93,17 +93,20 @@ A local client can also use stdio: `venv/bin/python tg_mcp.py` (no token needed;
 
 | Tool | What it does |
 |---|---|
-| `telegram_status` | Is the account logged in; user id and username |
+| `telegram_status` | Is the account logged in; user id, username, Premium |
 | `telegram_dialogs` | List chats, groups and channels |
 | `telegram_search` | Search all chats at once (`only_private` to skip groups and channels) |
 | `telegram_history` | One chat's messages, newest first; `limit`, `search`, `after`, `before` |
 | `telegram_info` | Details of a chat, channel or user |
 | `telegram_download` | Attachments of a post (with `album`) or a chat's latest messages; returns `download_url` per file |
-| `telegram_post` | Send text to a private chat (dry-run unless `execute: true`) |
-| `telegram_send_file` | Send up to 10 files to a private chat as one album, with caption and thumbnail (dry-run unless `execute: true`) |
+| `telegram_post` | Send text to a private chat, now or scheduled, optionally repeating or protected (dry-run unless `execute: true`) |
+| `telegram_send_file` | Send up to 10 files to a private chat as one album, with caption and thumbnail, as a voice message, scheduled or protected (dry-run unless `execute: true`) |
 | `telegram_export` | Export a whole chat in the background: `result.json` with every message plus attachments, packed into `export.zip` |
 | `telegram_export_status` | Progress of an export and, when done, `archive_url` / `result_url`; without `job` lists recent exports |
 | `telegram_export_cancel` | Stop a running export; what was exported so far stays valid |
+| `telegram_scheduled` | List a chat's scheduled messages with send time and repeat period |
+| `telegram_unschedule` | Cancel scheduled messages, or send them now (dry-run unless `execute: true`) |
+| `telegram_transcribe` | Telegram's speech-to-text for a voice or video message |
 
 Targets: `@username`, `t.me/...` links (public `t.me/name/123`, private `t.me/c/ID/123`, forum topics), numeric ids, `me`. Invite links are never joined automatically.
 
@@ -121,6 +124,22 @@ curl -fsS -H "Authorization: Bearer $TOKEN" -T ./clip.mp4 http://127.0.0.1:12020
 ```
 
 Or pass `url` with a direct http(s) link and the server downloads it. Videos are sent with a player (duration and size are read by `hachoir`); `as_document: true` sends a plain file. Files outside the outbox, including symlinks to the session, are rejected.
+
+### Scheduling and protection
+
+`telegram_post` and `telegram_send_file` accept:
+
+| Option | Meaning |
+|---|---|
+| `at` | Send later instead of now: `online` (when the recipient comes online), `+30m`, `+2h`, `+3d`, or an ISO time (`2026-12-24T09:00:00+03:00`; no offset = UTC). Telegram itself delivers it, even if this server is down. |
+| `repeat` | `daily`, `weekly`, `biweekly`, `monthly` (30 days), `quarterly` (91), `semiannual` (182), `yearly`: Telegram re-sends the message on this period after the first time. Needs `at`, Telegram Premium, and a single message (not an album). |
+| `protect` | The recipient cannot forward or save the message or file. |
+
+`telegram_scheduled` lists what is waiting; `telegram_unschedule` cancels it or sends it right away. Telethon 1.46 drops `noforwards` and the repeat period when sending files, so the client sets them on the raw request itself.
+
+### Voice transcription
+
+`telegram_transcribe` asks Telegram to turn a voice or video message into text. With Premium it is unlimited; without it Telegram allows a few short recordings per week, and the answer shows `trial_remains` and `trial_resets_at`. `telegram_export` with `transcribe: true` adds a `transcription` to every voice and video message, and stops asking once the free quota is used up. `telegram_status` shows whether the account has Premium.
 
 ### Fetching downloads
 

@@ -82,9 +82,9 @@ class Export(unittest.TestCase):
         ]
         FakeClient.fail_ids = {6}
         FakeClient.cancel_after = None
-        self.saved = (tg.TelegramClient, tg.memory_session, tg.api_credentials, tg.resolve, tg.utils.get_peer_id,
+        self.saved = (tg.Client, tg.memory_session, tg.api_credentials, tg.resolve, tg.utils.get_peer_id,
                       tg.utils.get_display_name)
-        tg.TelegramClient = FakeClient
+        tg.Client = FakeClient
         tg.memory_session = lambda: None
         tg.api_credentials = lambda: (1, 'a' * 32)
 
@@ -95,13 +95,13 @@ class Export(unittest.TestCase):
         tg.utils.get_display_name = lambda e: getattr(e, 'title', None)
 
     def tearDown(self):
-        (tg.TelegramClient, tg.memory_session, tg.api_credentials, tg.resolve, tg.utils.get_peer_id,
+        (tg.Client, tg.memory_session, tg.api_credentials, tg.resolve, tg.utils.get_peer_id,
          tg.utils.get_display_name) = self.saved
         tg._cancelled = False
 
     def run_export(self, **kw):
         args = dict(target='@test', job_dir=str(self.tmp / 'job'), media=tg.media_filter('all'),
-                    max_file_mb=2, after=None, before=None, archive=True, keep_files=False)
+                    max_file_mb=2, after=None, before=None, archive=True, keep_files=False, transcribe=False)
         args.update(kw)
         try:
             asyncio.run(tg.run_export(SimpleNamespace(**args)))
@@ -150,6 +150,29 @@ class Export(unittest.TestCase):
         result = json.loads((job / 'result.json').read_text())
         self.assertEqual([m['id'] for m in result['messages']], [1, 2])
         self.assertFalse(result['summary']['complete'])
+
+    def test_transcribe_voice_messages(self):
+        FakeClient.messages = [msg(1, 'hi'), msg(2, '', 'voice', size=3), msg(3, '', 'voice', size=3)]
+        calls = []
+
+        async def fake_transcribe(client, peer, msg_id, wait=90):
+            calls.append(msg_id)
+            if msg_id == 3:
+                raise tg.UserError('PREMIUM_ACCOUNT_REQUIRED: needs Telegram Premium')
+            return dict(message_id=msg_id, text='привет', pending=False, trial_remains=1, trial_resets_at=None)
+        saved = tg.transcribe_message
+        tg.transcribe_message = fake_transcribe
+        try:
+            job, state = self.run_export(transcribe=True, archive=False)
+        finally:
+            tg.transcribe_message = saved
+        result = json.loads((job / 'result.json').read_text())
+        by_id = {m['id']: m for m in result['messages']}
+        self.assertEqual(by_id[2]['transcription'], 'привет')
+        self.assertIn('PREMIUM_ACCOUNT_REQUIRED', by_id[3]['transcription_error'])
+        self.assertEqual(result['summary']['transcribed'], 1)
+        self.assertIn('PREMIUM', result['summary']['transcription_stopped'])
+        self.assertEqual(calls, [2, 3])
 
     def test_media_filter(self):
         self.assertEqual(tg.media_filter('none'), set())

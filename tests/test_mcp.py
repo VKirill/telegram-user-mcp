@@ -21,7 +21,8 @@ class Tools(unittest.TestCase):
         names = {t["name"] for t in tg_mcp.tool_list()}
         self.assertEqual(names, {"telegram_status", "telegram_dialogs", "telegram_search", "telegram_history",
                                  "telegram_info", "telegram_download", "telegram_post", "telegram_send_file",
-                                 "telegram_export", "telegram_export_status", "telegram_export_cancel"})
+                                 "telegram_export", "telegram_export_status", "telegram_export_cancel",
+                                 "telegram_scheduled", "telegram_unschedule", "telegram_transcribe"})
 
     def test_history_passes_period_and_search(self):
         self.assertEqual(argv("telegram_history", target="@x", limit=5, search="договор",
@@ -47,6 +48,19 @@ class Tools(unittest.TestCase):
                               delete_after=True, execute=True),
                          ["send", "@v", "--file", "a.mp4", "--file", "b.mp4", "--text", "c",
                           "--delete-after", "--execute"])
+
+    def test_schedule_protect_options(self):
+        self.assertEqual(argv("telegram_send_file", target="@v", files=["a.mp4"], at="online", protect=True),
+                         ["send", "@v", "--file", "a.mp4", "--at", "online", "--protect"])
+        self.assertEqual(argv("telegram_post", target="me", text="t", at="+1d", repeat="weekly", execute=True),
+                         ["send", "me", "--text", "t", "--at", "+1d", "--repeat", "weekly", "--execute"])
+
+    def test_scheduled_tools(self):
+        self.assertEqual(argv("telegram_scheduled", target="me"), ["scheduled", "me"])
+        self.assertEqual(argv("telegram_unschedule", target="me", ids=[5, "6"], send_now=True),
+                         ["unschedule", "me", "--id", "5", "--id", "6", "--send-now"])
+        self.assertEqual(argv("telegram_transcribe", target="@v", message_id=12),
+                         ["transcribe", "@v", "--message-id", "12"])
 
     def test_download_urls_only_inside_outbox(self):
         inside = os.path.join(tg_mcp.OUTBOX, "downloads", "j", "d", "media.mp4")
