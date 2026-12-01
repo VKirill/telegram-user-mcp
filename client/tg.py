@@ -17,12 +17,17 @@ from telethon.tl import functions, types
 
 ROOT = Path(__file__).resolve().parent
 # Session and API credentials. TG_PRIVATE_DIR lets one copy of this file serve several accounts.
-PRIVATE = Path(os.environ.get('TG_PRIVATE_DIR') or (ROOT / 'private'))
+# From a fresh clone (client/tg.py) the default is the same folder the MCP server and the
+# trigger listener use: <repo>/accounts/<TG_ACCOUNT_DIR or main>/private.
+_DEFAULT_PRIVATE = (ROOT.parent / 'accounts' / os.environ.get('TG_ACCOUNT_DIR', 'main') / 'private'
+                    if ROOT.name == 'client' else ROOT / 'private')
+PRIVATE = Path(os.environ.get('TG_PRIVATE_DIR') or _DEFAULT_PRIVATE)
 DEVICE_MODEL = os.environ.get('TG_DEVICE_MODEL', 'telegram-user-mcp')
 
 # Files for sending live only in the outbox; anything else on the host (sessions,
 # credentials) can never be attached. Agents copy files here or pass a URL.
-STACK = ROOT.parent.parent if ROOT.parent.name == 'accounts' else PRIVATE.parent
+STACK = (ROOT.parent.parent if ROOT.parent.name == 'accounts' else
+         ROOT.parent if ROOT.name == 'client' else PRIVATE.parent)
 OUTBOX = Path(os.environ.get('TG_OUTBOX') or (STACK / 'outbox'))
 MAX_FILE_BYTES = 2000 * 1024 * 1024  # Telegram limit for non-Premium accounts
 MAX_ALBUM = 10
@@ -632,6 +637,71 @@ def read_secret_file(path):
     return {}
 
 
+def mask_phone(phone):
+    digits = re.sub(r'\D', '', phone or '')
+    return '+' + digits[:1] + '*' * max(0, len(digits) - 3) + digits[-2:] if digits else '?'
+
+
+def ask_credentials():
+    """Interactive login: ask for whatever credentials are missing and save them (mode 600).
+
+    Runs only in the owner's own terminal, so secrets never pass through an agent."""
+    import getpass
+    path = PRIVATE / 'credentials.env'
+    saved = read_secret_file(path)
+    values = {k: os.environ.get(k) or saved.get(k) for k in ('TG_API_ID', 'TG_API_HASH', 'TG_PHONE')}
+    if all(values.values()):
+        return
+    print('Telegram API credentials: create an app at https://my.telegram.org/apps', file=sys.stderr)
+    while not (values['TG_API_ID'] or '').isdigit():
+        values['TG_API_ID'] = input('api_id (digits): ').strip()
+    while not re.fullmatch(r'[0-9a-fA-F]{32}', values['TG_API_HASH'] or ''):
+        values['TG_API_HASH'] = getpass.getpass('api_hash (32 characters, hidden): ').strip()
+    while not re.fullmatch(r'\+\d{7,15}', values['TG_PHONE'] or ''):
+        values['TG_PHONE'] = input('Phone number in international format, e.g. +79991234567: ').strip().replace(' ', '')
+    saved.update(values)
+    path.write_text(''.join(f'{k}={v}\n' for k, v in saved.items() if v))
+    path.chmod(0o600)
+
+
+async def interactive_login(client, phone):
+    import getpass
+    if await client.is_user_authorized():
+        me = await client.get_me()
+        emit(dict(authorized=True, user_id=me.id, username=me.username))
+        return
+    answer = input(f'Send a login code to {mask_phone(phone)}? [y/N] ').strip().lower()
+    if answer not in ('y', 'yes', 'д', 'да'):
+        raise UserError('Cancelled: no code was requested')
+    sent = await client.send_code_request(phone)
+    where = 'in the Telegram app' if isinstance(sent.type, types.auth.SentCodeTypeApp) else 'by SMS or call'
+    print(f'Telegram sent the code {where}.', file=sys.stderr)
+    for _ in range(3):
+        code = getpass.getpass('Login code (hidden): ').strip().replace(' ', '').replace('-', '')
+        try:
+            await client.sign_in(phone, code=code, phone_code_hash=sent.phone_code_hash)
+            break
+        except errors.PhoneCodeInvalidError:
+            print('Wrong code, try again.', file=sys.stderr)
+        except errors.PhoneCodeExpiredError:
+            raise UserError('The code expired; run login again')
+        except errors.SessionPasswordNeededError:
+            for _ in range(3):
+                try:
+                    await client.sign_in(password=getpass.getpass('Two-step verification password (hidden): '))
+                    break
+                except errors.PasswordHashInvalidError:
+                    print('Wrong password, try again.', file=sys.stderr)
+            else:
+                raise UserError('Wrong password three times; run login again')
+            break
+    else:
+        raise UserError('Wrong code three times; run login again')
+    me = await client.get_me()
+    emit(dict(authorized=True, user_id=me.id, username=me.username,
+              note='Logged in. The session is saved in ' + str(PRIVATE)))
+
+
 def consume_login_secret(key):
     path = PRIVATE / 'login.env'
     values = read_secret_file(path)
@@ -738,6 +808,10 @@ async def run(args):
                       note='Local input check only; no network or send. Add --execute for an authorized action.'))
             return
     send_plan = validate_send(args) if args.command == 'send' else None
+    if args.command == 'login':
+        if not sys.stdin.isatty():
+            raise UserError('login asks for codes and passwords: run it yourself in a terminal, not through an agent')
+        ask_credentials()
     credentials = read_secret_file(PRIVATE / 'credentials.env')
     for key in ('TG_API_ID', 'TG_API_HASH', 'TG_PHONE'):
         if os.environ.get(key):
@@ -763,6 +837,9 @@ async def run(args):
             emit(dict(authorized=authorized, credentials_configured=True,
                       user_id=me.id if me else None, username=me.username if me else None,
                       premium=bool(me.premium) if me else None))
+            return
+        if args.command == 'login':
+            await interactive_login(client, credentials.get('TG_PHONE'))
             return
         if args.command in ('login-start', 'login-code', 'login-password'):
             pending = PRIVATE / 'pending.json'
@@ -1232,6 +1309,7 @@ def main():
     sub = parser.add_subparsers(dest='command', required=True)
     for command in ('status', 'login-start', 'login-code', 'login-password'):
         sub.add_parser(command)
+    sub.add_parser('login', help='Interactive login in your own terminal: asks for API credentials, code and password')
     sub.add_parser('dialogs').add_argument('--limit', type=positive, default=30)
     for command in ('rich-send', 'rich-edit'):
         p = sub.add_parser(command, help='Native MTProto rich message; dry-run unless --execute')
@@ -1305,7 +1383,7 @@ def main():
     args = parser.parse_args()
     if getattr(args, 'after', None) and getattr(args, 'before', None) and args.after >= args.before:
         parser.error('--after must precede --before')
-    PRIVATE.mkdir(mode=0o700, exist_ok=True)
+    PRIVATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     PRIVATE.chmod(0o700)
     try:
         if args.command == 'export':

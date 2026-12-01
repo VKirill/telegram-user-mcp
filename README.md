@@ -3,6 +3,7 @@
 An MCP server that lets AI agents work with **your own Telegram account** (not a bot): read and search chats, download attachments, and send text and files to private chats. Built on [Telethon](https://docs.telethon.dev/) (MTProto user API).
 
 - 16 tools: status, dialogs, global search, chat history (period and text filters), chat info, download, send text, send files (albums, captions, thumbnails, voice messages), **Rich Messages** (headings, tables, collapsible details, formulas, galleries), **scheduled and repeating messages**, **protection from forwarding**, **Telegram's own voice transcription**, and **full chat export** to JSON with all attachments, like Telegram Desktop's "Export chat history".
+- **Set up by your agent**: paste [one prompt](#set-up-with-an-ai-agent) into your coding agent and it installs, connects and checks everything; you only log in.
 - Sending is **dry-run by default**: without `execute: true` a tool only shows the resolved recipient and files.
 - Plain text and files go only to **private chats** (a user, or `me` for Saved Messages). Rich Messages go to any chat the account can write to, including groups and channels it manages.
 - **Built-in agent guide**: the server sends usage instructions when a client connects, and [`skills/`](skills/) has ready-made agent skills that refer only to the tools, not to any local path.
@@ -12,6 +13,75 @@ An MCP server that lets AI agents work with **your own Telegram account** (not a
 
 > [!WARNING]
 > This server acts as you. Anyone with the token can read your chats and write on your behalf. Bind it to `127.0.0.1` or a private network (VPN / WireGuard) only, keep the token secret, and review what your agents send. Automating a user account is subject to [Telegram's terms](https://core.telegram.org/api/terms); avoid bulk messaging.
+
+## Set up with an AI agent
+
+Copy the prompt below and send it to your coding agent (Claude Code, Codex or any agent that can run shell commands and connect MCP servers). The agent installs the server, asks you a few questions, connects the tools and skills to itself and checks the result. You only create a Telegram app, run one login command in your own terminal and restart the agent. Your api_hash, login code and two-step password are typed only into that command and never pass through the agent.
+
+````text
+Set up telegram-user-mcp for me: an MCP server that lets you work with my own Telegram
+account (read, search, export, send, Rich Messages). Repository:
+https://github.com/VKirill/telegram-user-mcp — read its README first. Do every step yourself
+and stop only where I have to act. Talk to me in my language, one step at a time.
+
+Rules:
+- Never ask me to paste my api_hash, a login code or a password into this chat, and never
+  read them from files. I type them only into the `login` command in my own terminal.
+- Never run `client/tg.py login-start` or anything else that requests a login code.
+- Before changing anything outside the install folder (your MCP config, services), say what
+  you will change.
+
+Steps:
+1. Ask me:
+   a) Where should it run: on this computer only for you (local mode, simplest), or as an
+      always-on server that other agents or machines reach over the network (server mode)?
+   b) Which folder to install into. Suggest ~/telegram-user-mcp for local mode,
+      /opt/telegram-user-mcp for server mode.
+2. Check Python 3.11-3.13. If it is missing or `python3 -m venv` fails, use
+   `uv venv --python 3.12 venv`. On Windows use WSL: the server needs a Unix system.
+3. Clone the repository into the folder, create `venv`, install `requirements.txt`.
+   Run `venv/bin/python client/tg.py status`. A new install must answer
+   "credentials_configured": false. If it says true, TG_API_ID / TG_API_HASH / TG_PHONE are
+   already set in your environment and would override mine: name the variables (not their
+   values) and ask me before going on.
+4. Login (I do this part):
+   - Explain how to get api_id and api_hash: open https://my.telegram.org, log in with my
+     phone number, open "API development tools", create an app (any title and short name,
+     platform Desktop). Keep the page open.
+   - Give me the exact command for my own terminal:
+     cd <folder> && venv/bin/python client/tg.py login
+     It asks for api_id, api_hash and phone, asks before sending the code, then asks for the
+     code from Telegram and, if I have one, the two-step password. Secrets are not shown.
+   - Wait until I say it is done, then run `venv/bin/python client/tg.py status` and check
+     "authorized": true.
+5. Connect the server to yourself, under the name `telegram`:
+   - Local mode: a stdio server with the command
+     <folder>/venv/bin/python <folder>/tg_mcp.py
+     Claude Code: claude mcp add --scope user telegram -- <folder>/venv/bin/python <folder>/tg_mcp.py
+     Codex:       codex mcp add telegram -- <folder>/venv/bin/python <folder>/tg_mcp.py
+     Other agents: add the same command to their MCP config.
+     In local mode there is no HTTP server: to send a file, copy it into <folder>/outbox and
+     pass its name; for downloads use the `downloaded_to` path, not `download_url`.
+   - Server mode: create a token with `openssl rand -hex 32 > private/mcp-token`
+     (folder `private` mode 700, file 600), run `tg_mcp_http.py` as a service
+     (examples/systemd/ on Linux, a LaunchAgent on macOS), bind it to 127.0.0.1 or a private
+     network or VPN only, and check `curl http://127.0.0.1:12020/health`. Then connect over
+     HTTP with the header `Authorization: Bearer <token>`, for example
+     Claude Code: claude mcp add --scope user --transport http telegram http://HOST:12020/mcp --header "Authorization: Bearer $(cat <folder>/private/mcp-token)"
+     Codex: codex mcp add telegram --url http://HOST:12020/mcp --bearer-token-env-var TELEGRAM_MCP_TOKEN
+     (and set TELEGRAM_MCP_TOKEN for Codex). Never print the token in the chat.
+6. Install the skills: copy the folders from <folder>/skills/ into your skills folder
+   (Claude Code: ~/.claude/skills/; other agents: the folder their docs name).
+7. Tell me to restart you (or reload MCP servers) so the tools appear, and what to send you
+   afterwards: "check the Telegram connection". Then call telegram_status and
+   telegram_dialogs with limit 3.
+8. Ask whether you may send one test message to my Saved Messages. If I agree, send a short
+   Rich Message there with telegram_rich_send (first without execute, then with
+   execute: true) and ask me to look at it in Telegram.
+9. Finish with a short summary: folder, mode, how to update (git pull, then
+   venv/bin/pip install -r requirements.txt, restart the service in server mode) and how to
+   log out (Telegram > Settings > Devices).
+````
 
 ## How it works
 
@@ -37,7 +107,15 @@ python3 -m venv venv && venv/bin/pip install -r requirements.txt
 
 ### Login
 
-Get `api_id` and `api_hash` at <https://my.telegram.org/apps>. The session and credentials live in `accounts/<account>/private/` (mode 700); nothing else is written there.
+Get `api_id` and `api_hash` at <https://my.telegram.org/apps>. Then run, in your own terminal:
+
+```sh
+venv/bin/python client/tg.py login
+```
+
+It asks for `api_id`, `api_hash` and your phone number, asks before requesting the code, then asks for the code Telegram sends and, if you use one, the two-step password. Secrets are not echoed and are saved only in `accounts/main/private/` (mode 700), the same folder the MCP server reads; `TG_ACCOUNT_DIR` picks another account. `login` refuses to run without a terminal, so an agent cannot drive it.
+
+For automation, the same login works in steps: credentials in `credentials.env`, and the code and password each in `login.env`, which the client deletes after reading:
 
 ```sh
 export TG_PRIVATE_DIR=/opt/telegram-user-mcp/accounts/main/private
@@ -59,7 +137,7 @@ venv/bin/python client/tg.py login-password
 venv/bin/python client/tg.py status                  # {"authorized": true, ...}
 ```
 
-`TG_API_ID`, `TG_API_HASH` and `TG_PHONE` can also come from the environment. To log the session out, end it in Telegram → Settings → Devices.
+`TG_API_ID`, `TG_API_HASH` and `TG_PHONE` can also come from the environment, and then they override the file. To log the session out, end it in Telegram → Settings → Devices.
 
 ### Run
 
