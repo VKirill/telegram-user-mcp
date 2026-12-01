@@ -19,7 +19,7 @@ Sending uses the `telegram_rich_send` and `telegram_rich_edit` tools of the tele
 6. Fix a sent post with `telegram_rich_edit` (`message_id` from the send result) instead of sending a new one.
 7. Report `status`, `message_ids` and the chat. `verified` means Telegram stored it as a rich message.
 
-If a send fails with an unknown result (`failed_or_unknown`), check the chat first; retry only with the same `random_id` from the answer, so Telegram drops a duplicate.
+Statuses: `verified` is done. `rejected` means Telegram refused it with an error code and nothing was sent: fix the body and send again. `failed_or_unknown` means the connection broke and the result is unknown: check the chat first, and retry only with the same `random_id` from the answer, so Telegram returns the existing message instead of a duplicate.
 
 ## Tool arguments
 
@@ -86,8 +86,12 @@ Media is a separate block, by URL:
 </tg-slideshow>
 ```
 
+## Checked on a real account
+
+Every element above rendered as a native block in Saved Messages: headings, all inline styles (bold, italic, strike, marked, code, spoiler, links, inline `$math$`), numbered, nested and task lists, quotes, aligned tables, code blocks, `$$formulas$$`, open and closed details, footer, dividers, rich HTML, `rtl`, `reply_to`, media by URL (photo, video, audio), collages and slideshows. `telegram_rich_edit` also turns an earlier plain text message into a rich one.
+
 ## Guardrails
 
-- Telegram checks the final limits; the server rejects input over 1 MiB.
-- Media must be reachable by public `https` URL. Local files are not uploaded into rich posts; send them with `telegram_send_file` instead.
+- Length: a 56 000-character post went through, a 120 000-character one failed with `RICH_MESSAGE_MARKDOWN_INVALID`. Split anything longer than about 50 000 characters.
+- Media must be reachable by a public `https` URL: Telegram fetches it itself. To send a local file, use `telegram_send_file`.
 - Do not put secrets or private data from other chats into a post unless the user asked.

@@ -30,6 +30,7 @@ MAX_ALBUM = 10
 REPEAT_PERIODS = {'daily': 86400, 'weekly': 7 * 86400, 'biweekly': 14 * 86400, 'monthly': 30 * 86400,
                   'quarterly': 91 * 86400, 'semiannual': 182 * 86400, 'yearly': 365 * 86400}
 WHEN_ONLINE = 0x7FFFFFFE  # special schedule date: deliver when the recipient comes online
+LOCK_WAIT = int(os.environ.get('TG_LOCK_WAIT', '60'))  # seconds a command queues for the account
 SEND_REQUESTS = ('SendMessageRequest', 'SendMediaRequest', 'SendMultiMediaRequest')
 
 
@@ -47,6 +48,32 @@ class Client(TelegramClient):
                 if hasattr(request, key):
                     setattr(request, key, value)
         return await super().__call__(request, ordered, flood_sleep_threshold)
+
+
+def ogg_opus_duration(path):
+    """Exact length of an Ogg Opus file from its last granule position; None if not Ogg Opus."""
+    with open(path, 'rb') as f:
+        head = f.read(4096)
+        i = head.find(b'OpusHead')
+        if i < 0 or len(head) < i + 12:
+            return None
+        pre_skip = int.from_bytes(head[i + 10:i + 12], 'little')
+        f.seek(0, 2)
+        f.seek(max(0, f.tell() - 65536))
+        tail = f.read()
+    j = tail.rfind(b'OggS')
+    if j < 0 or len(tail) < j + 14:
+        return None
+    granule = int.from_bytes(tail[j + 6:j + 14], 'little', signed=True)
+    return max(0.0, (granule - pre_skip) / 48000)
+
+
+def voice_attributes(path):
+    """Telethon reads a wrong voice length from some Ogg files; set the exact one."""
+    seconds = ogg_opus_duration(path)
+    if seconds is None:
+        return None
+    return [types.DocumentAttributeAudio(duration=max(1, round(seconds)), voice=True)]
 
 
 def schedule_arg(value):
@@ -127,11 +154,56 @@ def parse_target(value):
     return entity, message, topic
 
 
+def username_of(entity):
+    """Main @username, or the first active one for accounts with several (collectible) names."""
+    name = getattr(entity, 'username', None)
+    if name:
+        return name
+    for u in getattr(entity, 'usernames', None) or []:
+        if getattr(u, 'active', False):
+            return u.username
+    return None
+
+
+def rich_plain(node):
+    """Readable plain text of a rich block tree (to_dict form), for search, history and export."""
+    if isinstance(node, list):
+        return '\n'.join(t for t in (rich_plain(x) for x in node) if t)
+    if not isinstance(node, dict):
+        return ''
+    kind = node.get('_', '')
+    if kind == 'TextPlain':
+        return node.get('text') or ''
+    if kind == 'TextConcat':
+        return ''.join(rich_plain(t) for t in node.get('texts') or [])
+    if 'source' in node:  # TextMath, PageBlockMath
+        return node.get('source') or ''
+    if kind.startswith('Text'):
+        return rich_plain(node.get('text')) if isinstance(node.get('text'), dict) else ''
+    if kind == 'PageTableRow':
+        return ' | '.join(rich_plain(c) for c in node.get('cells') or [])
+    if kind.startswith('PageListItem'):
+        mark = ('[x] ' if node.get('checked') else '[ ] ') if node.get('checkbox') else '- '
+        body = rich_plain(node.get('text') if 'text' in node else node.get('blocks'))
+        return mark + body
+    parts = [rich_plain(node.get(k)) for k in ('title', 'text', 'blocks', 'items', 'rows', 'caption')]
+    return '\n'.join(t for t in parts if t)
+
+
+def rich_text(rich):
+    return rich_plain([b.to_dict() for b in rich.blocks]) if rich is not None else ''
+
+
+def message_text(m):
+    """Message text; for a rich message (empty raw text) the plain text of its blocks."""
+    return m.raw_text or rich_text(getattr(m, 'rich_message', None))
+
+
 def message_record(m):
     f = m.file
     rich = getattr(m, 'rich_message', None)
     return dict(id=m.id, chat_id=m.chat_id, date=m.date, sender_id=m.sender_id,
-                text=m.raw_text, grouped_id=m.grouped_id,
+                text=message_text(m), grouped_id=m.grouped_id,
                 reply_to_msg_id=m.reply_to_msg_id,
                 file=None if not f else dict(name=f.name, ext=f.ext, size=f.size,
                                              mime_type=f.mime_type),
@@ -190,6 +262,12 @@ async def write_rich(client, args, content):
     receipt.write_text(json.dumps(record))
     try:
         result = await client(request)
+    except errors.RPCError as exc:
+        # Telegram answered with an error: nothing was sent or changed.
+        record.update(status='rejected', error=rpc_code(exc))
+        receipt.write_text(json.dumps(record))
+        emit(dict(operation=args.command, status='rejected', note='Telegram refused it; nothing was sent or changed'))
+        raise
     except Exception as exc:
         record.update(status='failed_or_unknown', error=type(exc).__name__)
         receipt.write_text(json.dumps(record))
@@ -352,7 +430,8 @@ async def send_messages(client, args, files, thumb):
             result = await client.send_file(
                 peer, str(files[0]), caption=text or None, force_document=args.as_document,
                 supports_streaming=not args.as_document, thumb=str(thumb) if thumb else None,
-                voice_note=bool(getattr(args, 'voice', False)), silent=args.silent or None, schedule=schedule)
+                voice_note=bool(getattr(args, 'voice', False)), silent=args.silent or None, schedule=schedule,
+                attributes=voice_attributes(files[0]) if getattr(args, 'voice', False) else None)
         else:
             result = await client.send_file(
                 peer, [str(f) for f in files], caption=[text] + [''] * (len(files) - 1),
@@ -379,7 +458,15 @@ async def send_messages(client, args, files, thumb):
                                                         duration=getattr(f, 'duration', None)),
                            protected=bool(getattr(m, 'noforwards', False)) or None,
                            repeat_seconds=getattr(m, 'schedule_repeat_period', None)))
-    record.update(status='scheduled' if schedule else 'verified', messages=checks)
+    status = 'verified'
+    if schedule:
+        # "When online" to a recipient who is online (always so in Saved Messages) is delivered at once.
+        pending = {x.id for x in await client.get_messages(peer, scheduled=True)}
+        status = 'scheduled' if any(m.id in pending for m in sent) else 'sent_now'
+    record.update(status=status, messages=checks)
+    if args.protect and not all(c['protected'] for c in checks):
+        record['warning'] = ('Telegram did not keep forwarding protection on this message '
+                             '(it never does in Saved Messages)')
     removed = []
     if fetched:
         shutil.rmtree(fetched.parent, ignore_errors=True)
@@ -598,6 +685,22 @@ async def download_record(client, m, out):
     return record
 
 
+async def download_rich_record(client, m, index, kind, media, out):
+    import tempfile
+    folder = Path(tempfile.mkdtemp(prefix=f'{m.chat_id}_{m.id}_rich{index}_', dir=out))
+    final = folder / ('media' + media_ext(kind, media))
+    partial = final.with_name(final.name + '.partial')
+    result = await client.download_media(media, file=str(partial))
+    if not result:
+        raise UserError('Telegram did not return a downloadable file')
+    Path(result).rename(final)
+    record = dict(id=m.id, chat_id=m.chat_id, date=m.date, text=message_text(m)[:300],
+                  rich_file=index, kind=kind, downloaded_to=str(final),
+                  downloaded_bytes=final.stat().st_size)
+    (folder / 'message.json').write_text(json.dumps(record, ensure_ascii=False, default=str, indent=2))
+    return record
+
+
 async def run(args):
     content = None
     if args.command in ('rich-send', 'rich-edit'):
@@ -682,7 +785,7 @@ async def run(args):
             emit(await transcribe_message(client, peer, args.message_id, args.wait))
         elif args.command == 'dialogs':
             async for d in client.iter_dialogs(limit=args.limit):
-                emit(dict(id=d.id, title=d.name, username=getattr(d.entity, 'username', None),
+                emit(dict(id=d.id, title=d.name, username=username_of(d.entity),
                           is_user=d.is_user, is_group=d.is_group, is_channel=d.is_channel))
         elif args.command == 'search':
             # Without an entity Telethon searches every dialog at once. The private-chat
@@ -699,7 +802,7 @@ async def run(args):
                                                   getattr(chat, 'last_name', None)))) or None)
                 emit(dict(chat_id=msg.chat_id, chat=name, is_private=bool(msg.is_private),
                           message_id=msg.id, date=msg.date.isoformat(),
-                          text=(msg.text or '')[:args.snippet]))
+                          text=(msg.text or rich_text(getattr(msg, 'rich_message', None)))[:args.snippet]))
                 found += 1
                 if found >= args.limit:
                     break
@@ -708,20 +811,29 @@ async def run(args):
             peer, message, topic = await resolve(client, args.target)
             e = await client.get_entity(peer)
             emit(dict(id=utils.get_peer_id(e), title=getattr(e, 'title', None),
-                      username=getattr(e, 'username', None), type=type(e).__name__,
+                      username=username_of(e), type=type(e).__name__,
                       message_id=message, topic_id=topic))
         else:
             out = None
             if args.command == 'download':
                 out = Path(args.output).expanduser().resolve()
                 out.mkdir(parents=True, exist_ok=True)
+            inspected = downloaded = 0
             async for m in selected_messages(client, args):
+                inspected += 1
                 record = message_record(m)
                 if out:
-                    if not m.file:
-                        continue
-                    record = await download_record(client, m, out)
+                    if m.file:
+                        emit(await download_record(client, m, out))
+                        downloaded += 1
+                    for i, (kind, media) in enumerate(rich_media(m), 1):
+                        emit(await download_rich_record(client, m, i, kind, media, out))
+                        downloaded += 1
+                    continue
                 emit(record)
+            if out:
+                emit(dict(inspected=inspected, downloaded=downloaded,
+                          note=None if downloaded else 'No attachments in the inspected messages'))
     finally:
         await client.disconnect()
 
@@ -775,7 +887,8 @@ def export_record(m, kind):
     record = dict(
         id=m.id, date=m.date, edit_date=m.edit_date, sender_id=m.sender_id,
         sender=utils.get_display_name(m.sender) or None if m.sender else None,
-        text=m.raw_text or '', reply_to_msg_id=m.reply_to_msg_id, grouped_id=m.grouped_id,
+        text=message_text(m), rich=True if getattr(m, 'rich_message', None) is not None else None,
+        reply_to_msg_id=m.reply_to_msg_id, grouped_id=m.grouped_id,
         views=m.views, forwards=m.forwards, media_type=kind,
         action=type(m.action).__name__.replace('MessageAction', '') if m.action else None,
         entities=[dict(type=type(e).__name__.replace('MessageEntity', ''), offset=e.offset,
@@ -866,6 +979,56 @@ async def export_file(client, m, kind, job, args):
     return dict(path=str(target.relative_to(job.dir)), size=size)
 
 
+def rich_media(m):
+    """(kind, Photo/Document) pairs embedded in a rich message: photos, videos, audio, files."""
+    rich = getattr(m, 'rich_message', None)
+    if rich is None:
+        return []
+    out = [('photo', p) for p in rich.photos if isinstance(p, types.Photo)]
+    for d in rich.documents:
+        if not isinstance(d, types.Document):
+            continue
+        attrs = {type(a).__name__: a for a in d.attributes}
+        kind = ('video' if 'DocumentAttributeVideo' in attrs else
+                'voice' if getattr(attrs.get('DocumentAttributeAudio'), 'voice', False) else
+                'audio' if 'DocumentAttributeAudio' in attrs else 'document')
+        out.append((kind, d))
+    return out
+
+
+def media_ext(kind, media):
+    if isinstance(media, types.Photo):
+        return '.jpg'
+    ext = utils.get_extension(media) or ''
+    return ext if re.fullmatch(r'\.[a-zA-Z0-9]{1,12}', ext) else '.bin'
+
+
+async def export_rich_file(client, m, index, kind, media, job, args):
+    size = getattr(media, 'size', None)
+    if args.max_file_mb and size and size > args.max_file_mb * 1024 * 1024:
+        job.state['files_skipped'] += 1
+        return dict(kind=kind, skipped='too_large')
+    folder = job.files / kind
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / f'{m.id}_rich{index}{media_ext(kind, media)}'
+    partial = target.with_name(target.name + '.partial')
+    try:
+        result = await client.download_media(media, file=str(partial))
+    except errors.FloodWaitError:
+        raise
+    except Exception as exc:
+        partial.unlink(missing_ok=True)
+        job.state['file_errors'] += 1
+        return dict(kind=kind, error=type(exc).__name__)
+    if not result:
+        job.state['file_errors'] += 1
+        return dict(kind=kind, error='no_file')
+    os.replace(result, target)
+    job.state['files'] += 1
+    job.state['bytes'] += target.stat().st_size
+    return dict(kind=kind, path=str(target.relative_to(job.dir)), size=target.stat().st_size)
+
+
 def archive_export(job, keep_files):
     import shutil
     import zipfile
@@ -946,7 +1109,7 @@ async def run_export(args):
             raise UserError('Export takes a chat, not a message link')
         entity = await client.get_entity(peer)
         chat = dict(id=utils.get_peer_id(entity), title=utils.get_display_name(entity) or None,
-                    username=getattr(entity, 'username', None), type=type(entity).__name__)
+                    username=username_of(entity), type=type(entity).__name__)
         filters = dict(after=args.after, before=args.before, media=sorted(kinds),
                        max_file_mb=args.max_file_mb, topic_id=topic)
         job.open(dict(format=EXPORT_FORMAT, chat=chat, exported_at=datetime.now(timezone.utc), filters=filters))
@@ -966,6 +1129,10 @@ async def run_export(args):
             record = export_record(m, kind)
             if kind in kinds and m.file:
                 record['file'].update(await export_file(client, m, kind, job, args))
+            rich_files = [(k, x) for k, x in rich_media(m) if k in kinds]
+            if rich_files:
+                record['rich_files'] = [await export_rich_file(client, m, i, k, x, job, args)
+                                        for i, (k, x) in enumerate(rich_files, 1)]
             if args.transcribe and kind in ('voice', 'video_note') and not job.state.get('transcription_stopped'):
                 try:
                     t = await transcribe_message(client, peer, m.id, wait=60)
@@ -1117,10 +1284,16 @@ def main():
             asyncio.run(run_export(args))
             return 0
         with (PRIVATE / 'client.lock').open('a') as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise UserError('Another Telegram command is running; run commands sequentially')
+            import time
+            deadline = time.monotonic() + LOCK_WAIT
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise UserError(f'Another Telegram command is still running after {LOCK_WAIT} s; try again later')
+                    time.sleep(0.3)
             asyncio.run(run(args))
     except errors.FloodWaitError as e:
         emit(dict(error='FloodWaitError', retry_after_seconds=e.seconds))

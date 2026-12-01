@@ -160,7 +160,11 @@ Collapsible text with *formatting*.
 </details>
 ```
 
-Supported: headings, **bold**, *italic*, ~~strike~~, ==marked==, `code`, `||spoiler||`, links, lists, task lists, quotes, tables, code blocks, `$$formulas$$`, dividers, `<details>`, `<footer>`, media by URL (`![](https://...)`) and `<tg-collage>` / `<tg-slideshow>` galleries. Without `execute: true` the tool only checks the input. After sending it reads the message back and reports `verified` when Telegram stored it as a rich message; a receipt with the `random_id` is kept so a failed send can be retried without a duplicate. `telegram_rich_edit` replaces the body of an earlier rich message by `message_id`.
+Supported: headings, **bold**, *italic*, ~~strike~~, ==marked==, `code`, `||spoiler||`, links, lists, task lists, quotes, tables, code blocks, `$$formulas$$`, dividers, `<details>`, `<footer>`, media by URL (`![](https://...)`) and `<tg-collage>` / `<tg-slideshow>` galleries. Without `execute: true` the tool only checks the input. After sending it reads the message back and reports `verified` when Telegram stored it as a rich message. A refusal by Telegram comes back as `rejected` with its error code; a broken connection as `failed_or_unknown` with the `random_id`, and a retry with that `random_id` returns the existing message instead of a duplicate. `telegram_rich_edit` replaces the body of an earlier message by `message_id`, including turning a plain text message into a rich one.
+
+Reading works too: `telegram_history`, `telegram_search` and `telegram_export` put the readable text of a rich message into `text`, and `telegram_download` / `telegram_export` save the photos, videos and audio embedded in it. Posts up to about 50 000 characters are safe; a 120 000-character post was refused with `RICH_MESSAGE_MARKDOWN_INVALID`.
+
+Plain `telegram_post` text understands simpler formatting: `**bold**`, `__italic__`, `~~strike~~`, `` `code` ``, code blocks and `[text](url)`.
 
 ### Agent skills
 
@@ -263,6 +267,7 @@ Logs contain rule names, ids and exit codes only. Test without Telegram: `venv/b
 | `TG_OUTBOX_TTL_HOURS` | `72` | Auto-delete age for outbox files (`0` = never) |
 | `TG_DEVICE_MODEL` | `telegram-user-mcp` | Device name shown in Telegram → Devices; keep it the same for the server and triggers |
 | `TG_TIMEOUT` | `180` | Default per-call timeout, seconds |
+| `TG_LOCK_WAIT` | `60` | How long a command waits in the queue while another one uses the account, seconds |
 
 ## Development
 
