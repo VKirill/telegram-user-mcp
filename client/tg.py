@@ -223,12 +223,40 @@ def message_text(m):
     return m.raw_text or rich_text(getattr(m, 'rich_message', None))
 
 
+def button_kind(button):
+    """callback, url, text (reply keyboard), request_peer, ... from the button's type class."""
+    name = type(getattr(button, 'type', None)).__name__
+    name = re.sub(r'^(InputInlineButtonType|InlineButtonType|InputButtonType|ButtonType)', '', name)
+    if name in ('Default', 'NoneType', ''):
+        return 'text'
+    return re.sub(r'(?<!^)(?=[A-Z])', '_', name).lower()
+
+
+def button_record(button):
+    record = dict(text=button.text, kind=button_kind(button))
+    url = getattr(getattr(button, 'type', None), 'url', None)
+    if url:
+        record['url'] = url
+    return record
+
+
+def buttons_of(m):
+    """Buttons under a message as rows, or None: inline buttons or a reply keyboard."""
+    markup = getattr(m, 'reply_markup', None)
+    rows = getattr(markup, 'rows', None)
+    if not rows:
+        return None
+    return dict(type='inline' if isinstance(markup, types.ReplyInlineMarkup) else 'keyboard',
+                rows=[[button_record(b) for b in row.buttons] for row in rows])
+
+
 def message_record(m):
     f = m.file
     rich = getattr(m, 'rich_message', None)
     return dict(id=m.id, chat_id=m.chat_id, date=m.date, sender_id=m.sender_id,
                 text=message_text(m), grouped_id=m.grouped_id,
                 reply_to_msg_id=m.reply_to_msg_id,
+                edit_date=getattr(m, 'edit_date', None), buttons=buttons_of(m),
                 file=None if not f else dict(name=f.name, ext=f.ext, size=f.size,
                                              mime_type=f.mime_type),
                 views=m.views, forwards=m.forwards,
@@ -291,6 +319,72 @@ async def edit_text(client, args):
     after = await client.get_messages(peer, ids=m.id)
     record.update(status='verified' if after and after.raw_text.strip() else 'accepted_unverified',
                   text=after.raw_text if after else None, attachment_kept=has_attachment(after) if kind == 'caption' else None)
+    emit(record)
+
+
+def pick_button(m, text=None, position=None):
+    """(row, column, button) chosen by position, exact text, or a unique part of the text."""
+    rows = getattr(getattr(m, 'reply_markup', None), 'rows', None) or []
+    flat = [(i, j, b) for i, row in enumerate(rows) for j, b in enumerate(row.buttons)]
+    if not flat:
+        raise UserError('This message has no buttons')
+    if position is not None:
+        found = [x for x in flat if (x[0], x[1]) == tuple(position)]
+    else:
+        found = ([x for x in flat if x[2].text == text]
+                 or [x for x in flat if text.casefold() in x[2].text.casefold()])
+    if len(found) != 1:
+        names = ', '.join(f'[{i},{j}] {b.text}' for i, j, b in flat)
+        raise UserError(f'{len(found)} buttons match; pass the exact text or position. Buttons: {names}')
+    return found[0]
+
+
+async def click_button(client, args):
+    """Press a button under a message, then read back what the bot did."""
+    peer, _, _ = await resolve(client, args.target)
+    m = await client.get_messages(peer, ids=args.message_id)
+    if not m:
+        raise UserError('Message unavailable or deleted')
+    row, column, button = pick_button(m, args.text, args.position)
+    record = dict(operation='click', chat_id=m.chat_id, message_id=m.id, row=row, column=column,
+                  button=button_record(button))
+    if not args.execute:
+        emit(dict(record, dry_run=True, buttons=buttons_of(m),
+                  note='Nothing pressed. Repeat with execute: true (--execute on the command line).'))
+        return
+    kind = record['button']['kind']
+    if kind == 'callback':
+        request = functions.messages.GetBotCallbackAnswerRequest(
+            peer=await client.get_input_entity(peer), msg_id=m.id, data=button.type.data)
+        try:
+            answer = await client(request)
+            record['answer'] = dict(text=answer.message, alert=bool(answer.alert), url=answer.url)
+        except errors.BotResponseTimeoutError:
+            record['answer'] = None
+            record['note'] = 'The bot did not answer the press in time; its reply may still come'
+    elif kind == 'text':
+        sent = await client.send_message(peer, button.text, parse_mode=None)
+        record['sent_message_id'] = sent.id
+    elif kind == 'request_peer':
+        if not args.share:
+            raise UserError('This button asks to pick a chat: pass share (the chat @username, link or id)')
+        shared, _, _ = await resolve(client, args.share)
+        await client(functions.messages.SendBotRequestedPeerRequest(
+            peer=await client.get_input_entity(peer), msg_id=m.id, button_id=button.type.button_id,
+            requested_peers=[await client.get_input_entity(shared)]))
+        record['shared'] = args.share
+    elif kind == 'url':
+        record['note'] = 'A link button only opens its url; nothing was sent'
+    else:
+        raise UserError(f'Buttons of kind {kind} are not supported')
+    await asyncio.sleep(args.wait)
+    after = await client.get_messages(peer, ids=m.id)
+    record['message_after'] = message_record(after) if after else None
+    newer = [x async for x in client.iter_messages(peer, min_id=m.id, limit=args.limit)]
+    for x in newer:
+        await complete_rich(client, x)
+    record['new_messages'] = [message_record(x) for x in reversed(newer)]
+    record['status'] = 'pressed'
     emit(record)
 
 
@@ -935,6 +1029,8 @@ async def run(args):
             await write_rich(client, args, content)
         elif args.command == 'edit':
             await edit_text(client, args)
+        elif args.command == 'click':
+            await click_button(client, args)
         elif send_plan is not None:
             await send_messages(client, args, *send_plan)
         elif args.command == 'scheduled':
@@ -1359,6 +1455,20 @@ def positive(value):
     return n
 
 
+def position_arg(value):
+    parts = value.split(',')
+    if len(parts) != 2 or not all(p.strip().isdigit() for p in parts):
+        raise argparse.ArgumentTypeError('expected row,column, for example 0,1')
+    return int(parts[0]), int(parts[1])
+
+
+def wait_arg(value):
+    seconds = float(value)
+    if not 0 <= seconds <= 30:
+        raise argparse.ArgumentTypeError('wait must be between 0 and 30 seconds')
+    return seconds
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1388,6 +1498,16 @@ def main():
     p.add_argument('--message-id', type=positive, required=True)
     p.add_argument('--text', required=True, help='New text; **bold**, __italic__, ~~strike~~, `code`, [text](url)')
     p.add_argument('--execute', action='store_true')
+    p = sub.add_parser('click', help='Press a button under a message and read back the result; dry-run unless --execute')
+    p.add_argument('target', help='Chat: @username, chat ID, link, or me')
+    p.add_argument('--message-id', type=positive, required=True)
+    which = p.add_mutually_exclusive_group(required=True)
+    which.add_argument('--text', help='Button text: exact, or a unique part of it')
+    which.add_argument('--position', type=position_arg, help='row,column from the buttons field (0-based)')
+    p.add_argument('--share', help='Chat to share for a chat-picker (request_peer) button')
+    p.add_argument('--wait', type=wait_arg, default=2.0, help='Seconds to wait for the bot before reading back')
+    p.add_argument('--limit', type=positive, default=10, help='Newer messages read back after the press')
+    p.add_argument('--execute', action='store_true', help='Really press the button')
     p = sub.add_parser('send', help='Send text and/or files to a private chat; dry-run unless --execute')
     p.add_argument('target', help='@username, user ID, or me (private chats only)')
     p.add_argument('--text', help='Message text, or caption of the first file')

@@ -23,7 +23,19 @@ class Tools(unittest.TestCase):
                                  "telegram_info", "telegram_download", "telegram_post", "telegram_send_file",
                                  "telegram_export", "telegram_export_status", "telegram_export_cancel",
                                  "telegram_scheduled", "telegram_unschedule", "telegram_transcribe",
-                                 "telegram_rich_send", "telegram_rich_edit", "telegram_edit"})
+                                 "telegram_rich_send", "telegram_rich_edit", "telegram_edit",
+                                 "telegram_click"})
+
+    def test_click_argv(self):
+        self.assertEqual(argv("telegram_click", target="@bot", message_id=9, text="➕ Канал"),
+                         ["click", "@bot", "--message-id", "9", "--text", "➕ Канал"])
+        self.assertEqual(argv("telegram_click", target="@bot", message_id=9, position=[1, 0], share="@ch",
+                              wait=3, execute=True),
+                         ["click", "@bot", "--message-id", "9", "--position", "1,0", "--share", "@ch",
+                          "--wait", "3.0", "--execute"])
+        for bad in ({"target": "@bot", "message_id": 9},
+                    {"target": "@bot", "message_id": 9, "text": "a", "position": [0, 0]}):
+            self.assertTrue(tg_mcp.call_tool("telegram_click", bad).startswith("Error: Pass exactly one"))
 
     def test_rich_tools_pass_body_on_stdin(self):
         send = tg_mcp.BY_NAME["telegram_rich_send"]

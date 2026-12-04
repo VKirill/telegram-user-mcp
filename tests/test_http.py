@@ -53,7 +53,7 @@ class HTTP(unittest.TestCase):
     def test_mcp_tools_list(self):
         status, data = self.req("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}))
         self.assertEqual(status, 200)
-        self.assertEqual(len(json.loads(data)["result"]["tools"]), 17)
+        self.assertEqual(len(json.loads(data)["result"]["tools"]), 18)
         status, _ = self.req("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}))
         self.assertEqual(status, 202)
 

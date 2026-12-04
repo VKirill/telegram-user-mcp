@@ -220,7 +220,7 @@ In this mode files are exchanged by path: to send a file the agent copies it int
 | `telegram_status` | Is the account logged in; user id, username, Premium |
 | `telegram_dialogs` | List chats, groups and channels |
 | `telegram_search` | Search all chats at once (`only_private` to skip groups and channels) |
-| `telegram_history` | One chat's messages, newest first; `limit`, `search`, `after`, `before` |
+| `telegram_history` | One chat's messages, newest first, with the buttons under each; `limit`, `search`, `after`, `before` |
 | `telegram_info` | Details of a chat, channel or user |
 | `telegram_download` | Attachments of a post (with `album`) or a chat's latest messages; returns `download_url` per file |
 | `telegram_post` | Send text to a private chat, now or scheduled, optionally repeating or protected (dry-run unless `execute: true`) |
@@ -233,6 +233,7 @@ In this mode files are exchanged by path: to send a file the agent copies it int
 | `telegram_transcribe` | Telegram's speech-to-text for a voice or video message |
 | `telegram_rich_send` | Send a Rich Message written in rich Markdown or HTML (dry-run unless `execute: true`) |
 | `telegram_rich_edit` | Replace the body of a Rich Message sent earlier (dry-run unless `execute: true`) |
+| `telegram_click` | Press a button under a bot message: inline, reply keyboard or chat picker; returns the bot's answer and new messages (dry-run unless `execute: true`) |
 | `telegram_edit` | Edit the text of your own message, or the caption of its photo, video or file; the attachment stays (dry-run unless `execute: true`) |
 
 Targets: `@username`, `t.me/...` links (public `t.me/name/123`, private `t.me/c/ID/123`, forum topics), numeric ids, `me`. Invite links are never joined automatically.
