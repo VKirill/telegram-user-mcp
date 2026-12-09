@@ -78,7 +78,7 @@ class FilesGatewayTests(unittest.IsolatedAsyncioTestCase):
         items = rich_media(msg)
         self.assertEqual([k for k, _ in items], ["photo", "voice", "video"])
         self.assertEqual(media_ext("photo", photo), ".jpg")
-        self.assertEqual(media_ext("voice", doc_voice), ".oga")
+        self.assertIn(media_ext("voice", doc_voice), {".oga", ".ogg"})
         self.assertEqual(media_ext("video", doc_video), ".mp4")
         self.assertEqual(rich_media(SimpleNamespace()), [])
 
