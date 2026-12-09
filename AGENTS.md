@@ -17,13 +17,21 @@ An MCP server that lets AI agents work with the owner's own Telegram account (a 
 
 ```
 telegram-user-mcp/
-├── tg_mcp.py              # MCP server: tool registry, JSON-RPC dispatch, stdio entry point
-├── tg_mcp_http.py         # HTTP transport with bearer auth + /files outbox endpoint
-├── tg_triggers.py         # Optional listener: runs commands on matching incoming messages
+├── tg_mcp.py              # Thin stdio MCP launcher -> server_app.main_stdio
+├── tg_mcp_http.py         # Thin HTTP MCP launcher -> server_app.main_http
+├── tg_triggers.py         # Thin trigger listener launcher -> triggers.commands.main
 ├── client/
-│   ├── tg.py              # Telethon CLI; the only module that talks to Telegram
-│   └── tests/             # Client unit tests (unittest)
-├── tests/                 # Server and HTTP unit tests (unittest)
+│   └── tg.py              # Thin Telethon CLI launcher -> client_main.main
+├── src/telegram_user_mcp/
+│   ├── server_app.py      # MCP server wiring, tool registry, stdio/HTTP entry points
+│   ├── client_main.py     # Telethon CLI entry point and subcommand dispatch
+│   ├── account/           # Account status, login, dialogs, search, info, history
+│   ├── messaging/         # Rich messages, edit, click, scheduled, transcribe, post
+│   ├── files/             # Outbox-restricted file sends and media downloads
+│   ├── export/            # Background full-chat export job
+│   ├── triggers/          # Incoming-message trigger listener and rule matching
+│   └── infrastructure/    # Config, CLI/output/logging, errors, outbox, client_process, mcp/, telegram/
+├── tests/                 # Unified unittest suite (including test_architecture.py)
 ├── skills/                # Agent skills shipped to users (telegram-user, telegram-rich-messages)
 ├── examples/              # launchd/systemd units, MCP client config, triggers example
 ├── docs/                  # User documentation pages (linked from README)
@@ -40,12 +48,12 @@ Runtime folders created at install time and ignored by git: `accounts/<name>/pri
 
 | File | Purpose |
 |------|---------|
-| `tg_mcp.py` | stdio MCP server (local mode); `TOOLS` list defines every MCP tool |
-| `tg_mcp_http.py` | HTTP MCP server (server mode); requires `TG_MCP_TOKEN` |
-| `client/tg.py` | argparse CLI run as a subprocess per tool call; also `login` in the owner's terminal |
-| `tg_triggers.py` | Incoming-message trigger listener |
+| `tg_mcp.py` | Thin stdio MCP launcher → `src/telegram_user_mcp/server_app.py:main_stdio` |
+| `tg_mcp_http.py` | Thin HTTP MCP launcher → `src/telegram_user_mcp/server_app.py:main_http` (requires `TG_MCP_TOKEN`) |
+| `client/tg.py` | Thin CLI launcher → `src/telegram_user_mcp/client_main.py:main` |
+| `tg_triggers.py` | Thin trigger launcher → `src/telegram_user_mcp/triggers/commands.py:main` |
 | `requirements.txt` | Telethon, python-dotenv, cryptg, hachoir |
-| `.github/workflows/ci.yml` | Runs both unittest suites |
+| `.github/workflows/ci.yml` | Runs the unified unittest suite |
 
 ## Documentation
 
@@ -72,13 +80,13 @@ Files under `.ai-factory/` and `.claude/` are local to the maintainer's machine 
 | .ai-factory/DESCRIPTION.md | Project specification and tech stack |
 | .ai-factory/ARCHITECTURE.md | Architecture: Structured Modules (Technical Layer); target layout and dependency rules |
 | .ai-factory/rules/base.md | Detected coding conventions |
-| .claude/skills/telethon-user-client/ | Telethon reference skill for agents editing `client/tg.py` |
+| .claude/skills/telethon-user-client/ | Telethon reference skill for agents editing `*/gateway.py` and `infrastructure/telegram/` |
 
 ## Agent Rules
 
 - Never combine shell commands with `&&`, `||`, or `;` — execute each command as a separate call.
   - Wrong: `git checkout main && git pull`
   - Right: First `git checkout main`, then `git pull origin main`
-- Run tests with `make test` (or `make ci` for syntax check + tests; add `VENV=.venv` if the venv lives there). Without Make: `python -m unittest discover -s tests -v` and, inside `client/`, the same command. Tests must never reach Telegram.
+- Run tests with `make test` (or `make ci` for syntax check + tests; add `VENV=.venv` if the venv lives there). Without Make: `python -m unittest discover -s tests -t . -v`. Tests must never reach Telegram.
 - Never run `make login` or `make run` on the owner's behalf: login needs the owner's terminal, and the server acts as the account.
 - Never read, print or commit session files, credentials, login codes or tokens.

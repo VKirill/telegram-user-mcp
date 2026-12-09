@@ -16,6 +16,11 @@
 | `TG_DEVICE_MODEL` | `telegram-user-mcp` | Device name shown in Telegram → Devices; keep it the same for the server and triggers |
 | `TG_TIMEOUT` | `180` | Default per-call timeout, seconds |
 | `TG_LOCK_WAIT` | `60` | How long a command waits in the queue while another one uses the account, seconds |
+| `TG_LOG_LEVEL` | `WARNING` | Log level written to `stderr` (never logs message text or secrets) |
+| `TG_SCRIPT` | `<root>/accounts/<account>/tg.py` if present, else `<root>/client/tg.py` | Path to the Telethon client launcher script |
+| `TG_PYTHON` | `<root>/venv/bin/python` if present, else `sys.executable` | Python interpreter used to run `TG_SCRIPT` |
+| `TG_TRIGGERS_FILE` | `<root>/triggers/<account>.json` | Path to the trigger rules JSON file |
+| `TG_TRIGGER_TIMEOUT` | `60` | Timeout for each trigger action command, seconds |
 
 ## See Also
 
