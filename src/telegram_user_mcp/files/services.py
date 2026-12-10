@@ -18,7 +18,13 @@ from telegram_user_mcp.infrastructure.outbox import outbox_file
 from telegram_user_mcp.infrastructure.output import emit
 
 from .gateway import media_ext, rich_media, voice_attributes
-from .models import MAX_ALBUM, MAX_FILE_BYTES, check_url
+from .models import (
+    MAX_ALBUM,
+    MAX_FILE_BYTES,
+    check_url,
+    validate_reply_to,
+    validate_send_media_flags,
+)
 
 log = get_logger(__name__)
 
@@ -67,10 +73,17 @@ def validate_send(args: Any, outbox: Path) -> tuple[list[Path], Path | None]:
     count = len(files) + (1 if args.url else 0)
     if count > MAX_ALBUM:
         raise UserError(f"At most {MAX_ALBUM} files per send (one album)")
-    if args.thumb and count != 1:
-        raise UserError("--thumb works only with exactly one file")
-    if getattr(args, "voice", False) and count != 1:
-        raise UserError("--voice works only with exactly one audio file")
+    is_voice = bool(getattr(args, "voice", False))
+    is_video_note = bool(getattr(args, "video_note", False))
+    as_document = bool(getattr(args, "as_document", False))
+    validate_send_media_flags(
+        count=count,
+        thumb=bool(args.thumb),
+        voice=is_voice,
+        video_note=is_video_note,
+        as_document=as_document,
+    )
+    reply_to = validate_reply_to(getattr(args, "reply_to", None))
     thumb = outbox_file(outbox, args.thumb) if args.thumb else None
     if not count and not (args.text or "").strip():
         raise UserError("Nothing to send: pass --text and/or files")
@@ -79,6 +92,12 @@ def validate_send(args: Any, outbox: Path) -> tuple[list[Path], Path | None]:
             raise UserError("--repeat needs --at with the first send time")
         if count > 1:
             raise UserError("Telegram repeats only a single message, not an album")
+    log.debug(
+        "send validated files=%d video_note=%s reply_to=%s",
+        count,
+        is_video_note,
+        reply_to,
+    )
     return files, thumb
 
 
@@ -103,6 +122,8 @@ class SendService:
             name=" ".join(filter(None, (recipient.first_name, recipient.last_name))) or None,
         )
         text = args.text or ""
+        is_video_note = bool(getattr(args, "video_note", False))
+        reply_to = getattr(args, "reply_to", None)
         planned = [dict(name=f.name, size=f.stat().st_size) for f in files]
         if args.url:
             planned.append(dict(url=args.url))
@@ -116,6 +137,8 @@ class SendService:
                     files=planned,
                     text_chars=len(text),
                     thumb=thumb.name if thumb else None,
+                    video_note=is_video_note,
+                    reply_to=reply_to,
                     scheduled_for=messaging.schedule_label(args.at),
                     repeat=args.repeat,
                     protect=args.protect,
@@ -138,6 +161,8 @@ class SendService:
             status="pending",
             files=[dict(name=f.name, size=f.stat().st_size) for f in files],
             text_chars=len(text),
+            video_note=is_video_note,
+            reply_to=reply_to,
         )
         receipt.write_text(json.dumps(record, ensure_ascii=False))
         overrides: dict[str, Any] = {}
@@ -155,7 +180,11 @@ class SendService:
             with self._messages.send_overrides(overrides):
                 if not files:
                     result = await self._messages.send_message(
-                        peer, text, silent=args.silent or None, schedule=schedule
+                        peer,
+                        text,
+                        reply_to=reply_to,
+                        silent=args.silent or None,
+                        schedule=schedule,
                     )
                 elif len(files) == 1:
                     is_voice = bool(getattr(args, "voice", False))
@@ -167,6 +196,8 @@ class SendService:
                         supports_streaming=not args.as_document,
                         thumb=str(thumb) if thumb else None,
                         voice_note=is_voice,
+                        video_note=is_video_note,
+                        reply_to=reply_to,
                         silent=args.silent or None,
                         schedule=schedule,
                         attributes=voice_attributes(files[0]) if is_voice else None,
@@ -178,6 +209,7 @@ class SendService:
                         caption=[text] + [""] * (len(files) - 1),
                         force_document=args.as_document,
                         supports_streaming=not args.as_document,
+                        reply_to=reply_to,
                         silent=args.silent or None,
                         schedule=schedule,
                     )
@@ -209,6 +241,8 @@ class SendService:
                     kind=(
                         "voice"
                         if getattr(m, "voice", None)
+                        else "video_note"
+                        if getattr(m, "video_note", None)
                         else "video"
                         if getattr(m, "video", None)
                         else "gif"
@@ -256,7 +290,13 @@ class SendService:
                 thumb.unlink()
         record["removed_from_outbox"] = removed
         receipt.write_text(json.dumps(record, ensure_ascii=False, default=str, indent=2))
-        log.info("send executed status=%s messages=%d files=%d", status, len(sent), len(files))
+        log.info(
+            "send executed status=%s messages=%d files=%d video_note=%s",
+            status,
+            len(sent),
+            len(files),
+            is_video_note,
+        )
         emit(dict(record, receipt=str(receipt)))
 
 

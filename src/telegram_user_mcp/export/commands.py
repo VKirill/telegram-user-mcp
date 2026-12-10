@@ -2,20 +2,41 @@
 from __future__ import annotations
 
 import argparse
+import os
 import signal
 from datetime import datetime, timezone
 from typing import Any
 
 from telegram_user_mcp import account
 from telegram_user_mcp.export.models import MEDIA_KINDS, media_filter
-from telegram_user_mcp.export.services import ExportJob, ExportService
+from telegram_user_mcp.export.services import ExportJob, ExportService, deliver_export_webhook
 from telegram_user_mcp.files import FilesGateway
 from telegram_user_mcp.infrastructure.cli import CommandSpec, date_arg, positive
-from telegram_user_mcp.infrastructure.config import ClientPaths
+from telegram_user_mcp.infrastructure.config import ClientPaths, webhook_config
 from telegram_user_mcp.infrastructure.errors import UserError
 from telegram_user_mcp.infrastructure.output import emit
 from telegram_user_mcp.infrastructure.telegram.client import create_client, memory_session
 from telegram_user_mcp.messaging import MessagesGateway
+
+
+def _notify_export_webhook(job: ExportJob, args: argparse.Namespace, paths: ClientPaths) -> None:
+    webhook_url = getattr(args, "webhook_url", None)
+    if not webhook_url:
+        return
+    wh = webhook_config(root=paths.stack_dir)
+    history_path = (
+        wh.history_file
+        if os.environ.get("TG_WEBHOOK_HISTORY_FILE") or os.environ.get("TG_PRIVATE_DIR")
+        else (paths.private_dir / "webhook-deliveries.jsonl")
+    )
+    deliver_export_webhook(
+        job,
+        webhook_url,
+        webhook_cfg=wh,
+        outbox_dir=paths.outbox_dir,
+        history_path=history_path,
+        public_files_url=getattr(args, "public_files_url", None),
+    )
 
 
 async def run_export(args: argparse.Namespace, paths: ClientPaths) -> None:
@@ -51,6 +72,7 @@ async def run_export(args: argparse.Namespace, paths: ClientPaths) -> None:
             error=str(exc) if isinstance(exc, UserError) else type(exc).__name__,
             finished_at=datetime.now(timezone.utc),
         )
+        _notify_export_webhook(job, args, paths)
         raise
 
     service = ExportService(MessagesGateway(client), FilesGateway(client), job)
@@ -66,6 +88,7 @@ async def run_export(args: argparse.Namespace, paths: ClientPaths) -> None:
     finally:
         await client.disconnect()
 
+    _notify_export_webhook(job, args, paths)
     emit(state)
     if state.get("status") == "failed":
         raise UserError(state.get("error") or "Export failed")
@@ -91,5 +114,13 @@ def register(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
         "--transcribe",
         action="store_true",
         help="Add Telegram's transcription of voice and video messages",
+    )
+    p.add_argument(
+        "--webhook-url",
+        help="Optional allowlisted http(s) URL for export completion callback",
+    )
+    p.add_argument(
+        "--public-files-url",
+        help="Base public /files URL for archive_url and result_url in webhook payloads",
     )
     p.set_defaults(command_spec=CommandSpec(name="export", flow="custom", lock=False, run=run_export))

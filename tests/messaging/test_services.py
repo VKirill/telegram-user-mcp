@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import logging
 import sys
 import tempfile
 import unittest
@@ -15,12 +16,17 @@ from unittest.mock import AsyncMock, patch
 from telegram_user_mcp.infrastructure.errors import UserError
 from telegram_user_mcp.messaging.services import (
     ButtonService,
+    ChatActionsService,
+    DraftsService,
     EditService,
+    PollsService,
+    ReactionsService,
     ReadService,
     RichService,
     ScheduleService,
     SearchService,
     TranscribeService,
+    WebAppService,
 )
 
 
@@ -376,6 +382,287 @@ class ScheduleAndButtonSafetyTest(unittest.IsolatedAsyncioTestCase):
         gateway.bot_callback.assert_not_called()
         gateway.send_message.assert_not_called()
         gateway.send_requested_peer.assert_not_called()
+
+
+class ChatActionsServiceTest(unittest.IsolatedAsyncioTestCase):
+    async def test_forward_dry_run_and_execute(self):
+        gateway = SimpleNamespace(
+            resolve=AsyncMock(side_effect=[("src", None, None), ("dst", None, None), ("src", None, None), ("dst", None, None)]),
+            forward_messages=AsyncMock(return_value="res"),
+            sent_ids=lambda _r: [101, 102],
+        )
+        svc = ChatActionsService(gateway)
+        args = SimpleNamespace(
+            from_target="@src",
+            to_target="@dst",
+            message_ids=[1, 2, 1],
+            silent=True,
+            drop_author=True,
+            drop_media_captions=False,
+            noforwards=False,
+            execute=False,
+        )
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            await svc.forward(args)
+        dry = json.loads(out.getvalue())
+        self.assertTrue(dry["dry_run"])
+        self.assertEqual(dry["message_ids"], [1, 2])
+        gateway.forward_messages.assert_not_called()
+
+        args.execute = True
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            await svc.forward(args)
+        done = json.loads(out.getvalue())
+        self.assertEqual(done["status"], "forwarded")
+        self.assertEqual(done["forwarded_message_ids"], [101, 102])
+        gateway.forward_messages.assert_awaited_once_with(
+            "dst",
+            "src",
+            [1, 2],
+            silent=True,
+            drop_author=True,
+            drop_media_captions=False,
+            noforwards=False,
+        )
+
+    async def test_delete_pin_and_mark_read(self):
+        gateway = SimpleNamespace(
+            resolve=AsyncMock(return_value=("peer", None, None)),
+            delete_messages=AsyncMock(),
+            pin_message=AsyncMock(),
+            unpin_message=AsyncMock(),
+            mark_read=AsyncMock(return_value=True),
+        )
+        svc = ChatActionsService(gateway)
+
+        del_args = SimpleNamespace(target="@c", message_ids=[5, 6], revoke=True, execute=False)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            await svc.delete(del_args)
+        self.assertTrue(json.loads(out.getvalue())["dry_run"])
+        gateway.delete_messages.assert_not_called()
+
+        del_args.execute = True
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            await svc.delete(del_args)
+        self.assertEqual(json.loads(out.getvalue())["status"], "deleted")
+        gateway.delete_messages.assert_awaited_once_with("peer", [5, 6], revoke=True)
+
+        pin_args = SimpleNamespace(target="@c", message_id=9, unpin=False, notify=True, pm_oneside=False, execute=False)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            await svc.pin(pin_args)
+        self.assertTrue(json.loads(out.getvalue())["dry_run"])
+        gateway.pin_message.assert_not_called()
+
+        pin_args.execute = True
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            await svc.pin(pin_args)
+        self.assertEqual(json.loads(out.getvalue())["status"], "pinned")
+        gateway.pin_message.assert_awaited_once_with("peer", 9, notify=True, pm_oneside=False)
+
+        pin_args.unpin = True
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            await svc.pin(pin_args)
+        self.assertEqual(json.loads(out.getvalue())["status"], "unpinned")
+        gateway.unpin_message.assert_awaited_once_with("peer", 9, notify=True)
+
+        read_args = SimpleNamespace(target="@c", max_id=42, clear_mentions=True, clear_reactions=False, execute=False)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            await svc.mark_read(read_args)
+        self.assertTrue(json.loads(out.getvalue())["dry_run"])
+        gateway.mark_read.assert_not_called()
+
+        read_args.execute = True
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            await svc.mark_read(read_args)
+        self.assertEqual(json.loads(out.getvalue())["status"], "marked_read")
+        gateway.mark_read.assert_awaited_once_with(
+            "peer", max_id=42, clear_mentions=True, clear_reactions=False
+        )
+
+
+class DraftsAndReactionsServiceTest(unittest.IsolatedAsyncioTestCase):
+    async def test_drafts_list_and_save_never_logs_draft_text(self):
+        secret_draft = "CONFIDENTIAL_DRAFT_BODY_XYZ"
+        gateway = SimpleNamespace(
+            resolve=AsyncMock(return_value=("peer", None, None)),
+            get_all_drafts=AsyncMock(return_value=[{"chat_id": 1, "text": secret_draft}]),
+            save_draft=AsyncMock(return_value=True),
+        )
+        svc = DraftsService(gateway)
+
+        with self.assertLogs("telegram_user_mcp.messaging.services", level=logging.DEBUG) as logs:
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                await svc.list(SimpleNamespace())
+            lines = [json.loads(line) for line in out.getvalue().splitlines()]
+            self.assertEqual(lines, [{"chat_id": 1, "text": secret_draft}, {"drafts": 1}])
+
+            save_args = SimpleNamespace(
+                target="@alice", text=secret_draft, clear=False, reply_to=7, no_webpage=True, execute=False
+            )
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                await svc.save(save_args)
+            self.assertTrue(json.loads(out.getvalue())["dry_run"])
+            gateway.save_draft.assert_not_called()
+
+            save_args.execute = True
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                await svc.save(save_args)
+            self.assertEqual(json.loads(out.getvalue())["status"], "saved")
+            gateway.save_draft.assert_awaited_once_with(
+                "peer", secret_draft, reply_to=7, no_webpage=True
+            )
+
+        joined_logs = "\n".join(logs.output)
+        self.assertNotIn(secret_draft, joined_logs)
+
+    async def test_reactions_react_and_list(self):
+        gateway = SimpleNamespace(
+            resolve=AsyncMock(return_value=("peer", None, None)),
+            send_reaction=AsyncMock(),
+            get_reactions_list=AsyncMock(return_value={"count": 1, "reactions": [], "next_offset": None}),
+        )
+        svc = ReactionsService(gateway)
+
+        react_args = SimpleNamespace(target="@c", message_id=5, emoji="👍", remove=False, big=False, execute=False)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            await svc.react(react_args)
+        self.assertTrue(json.loads(out.getvalue())["dry_run"])
+        gateway.send_reaction.assert_not_called()
+
+        react_args.execute = True
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            await svc.react(react_args)
+        self.assertEqual(json.loads(out.getvalue())["status"], "reacted")
+        gateway.send_reaction.assert_awaited_once_with("peer", 5, emoji="👍", remove=False, big=False)
+
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            await svc.list(SimpleNamespace(target="@c", message_id=5, emoji="👍", limit=20))
+        self.assertEqual(json.loads(out.getvalue())["count"], 1)
+
+
+class PollsAndWebAppServiceTest(unittest.IsolatedAsyncioTestCase):
+    async def test_poll_create_vote_results_never_logs_question(self):
+        secret_question = "SECRET_POLL_QUESTION_999"
+        poll_data = {
+            "id": 77,
+            "hash": 0,
+            "question": secret_question,
+            "closed": False,
+            "public_voters": False,
+            "multiple_choice": False,
+            "quiz": False,
+            "answers": [{"text": "Yes", "option": b"0"}, {"text": "No", "option": b"1"}],
+        }
+        gateway = SimpleNamespace(
+            resolve=AsyncMock(return_value=("peer", None, None)),
+            create_poll=AsyncMock(return_value=SimpleNamespace(id=30)),
+            get_messages=AsyncMock(return_value=SimpleNamespace(id=30)),
+            poll_info=lambda _m: poll_data,
+            vote_poll=AsyncMock(return_value={"total_voters": 1, "results": []}),
+            get_poll_results=AsyncMock(return_value={"total_voters": 1, "results": []}),
+        )
+        svc = PollsService(gateway)
+
+        with self.assertLogs("telegram_user_mcp.messaging.services", level=logging.DEBUG) as logs:
+            create_args = SimpleNamespace(
+                target="@c",
+                question=secret_question,
+                options=["Yes", "No"],
+                multiple_choice=False,
+                quiz=False,
+                correct_option=None,
+                public_voters=False,
+                silent=False,
+                execute=False,
+            )
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                await svc.create(create_args)
+            self.assertTrue(json.loads(out.getvalue())["dry_run"])
+            gateway.create_poll.assert_not_called()
+
+            create_args.execute = True
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                await svc.create(create_args)
+            created = json.loads(out.getvalue())
+            self.assertEqual((created["status"], created["message_id"]), ("created", 30))
+
+            vote_args = SimpleNamespace(
+                target="@c", message_id=30, option_indices=None, option_texts=["Yes"], execute=False
+            )
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                await svc.vote(vote_args)
+            dry_vote = json.loads(out.getvalue())
+            self.assertTrue(dry_vote["dry_run"])
+            self.assertEqual(dry_vote["selected_options"], ["Yes"])
+            gateway.vote_poll.assert_not_called()
+
+            vote_args.execute = True
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                await svc.vote(vote_args)
+            self.assertEqual(json.loads(out.getvalue())["status"], "voted")
+            gateway.vote_poll.assert_awaited_once_with("peer", 30, [b"0"])
+
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                await svc.results(SimpleNamespace(target="@c", message_id=30))
+            self.assertEqual(json.loads(out.getvalue())["question"], secret_question)
+
+        self.assertNotIn(secret_question, "\n".join(logs.output))
+
+    async def test_poll_vote_rejects_closed_or_missing_poll(self):
+        gateway = SimpleNamespace(
+            resolve=AsyncMock(return_value=("peer", None, None)),
+            get_messages=AsyncMock(return_value=SimpleNamespace(id=1)),
+            poll_info=lambda _m: None,
+        )
+        with self.assertRaises(UserError):
+            await PollsService(gateway).vote(
+                SimpleNamespace(target="@c", message_id=1, option_indices=[0], option_texts=None, execute=False)
+            )
+        gateway.poll_info = lambda _m: {"closed": True, "answers": []}
+        with self.assertRaises(UserError):
+            await PollsService(gateway).vote(
+                SimpleNamespace(target="@c", message_id=1, option_indices=[0], option_texts=None, execute=False)
+            )
+
+    async def test_webapp_open_never_logs_signed_url_or_writes_disk(self):
+        signed_url = "https://miniapp.example/#tgWebAppData=SUPER_SECRET_SIGNED_TOKEN"
+        gateway = SimpleNamespace(
+            resolve=AsyncMock(return_value=("peer", None, None)),
+            open_webapp=AsyncMock(return_value={"url": signed_url, "query_id": 987, "fullsize": True}),
+        )
+        svc = WebAppService(gateway)
+
+        with self.assertLogs("telegram_user_mcp.messaging.services", level=logging.DEBUG) as logs:
+            args = SimpleNamespace(
+                mode="app",
+                bot="@mybot",
+                peer="@chat",
+                url=None,
+                short_name="mini",
+                start_param="SECRET_START_PARAM",
+                platform="web",
+                compact=False,
+                execute=False,
+            )
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                await svc.open(args)
+            dry = json.loads(out.getvalue())
+            self.assertTrue(dry["dry_run"])
+            gateway.open_webapp.assert_not_called()
+
+            args.execute = True
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                await svc.open(args)
+            res = json.loads(out.getvalue())
+            self.assertEqual(res["status"], "opened")
+            self.assertEqual(res["url"], signed_url)
+            self.assertIn("security_warning", res)
+
+        joined_logs = "\n".join(logs.output)
+        self.assertNotIn(signed_url, joined_logs)
+        self.assertNotIn("SUPER_SECRET_SIGNED_TOKEN", joined_logs)
+        self.assertNotIn("SECRET_START_PARAM", joined_logs)
+        self.assertIn("open_webapp mode=app bot=@mybot", joined_logs)
 
 
 if __name__ == "__main__":

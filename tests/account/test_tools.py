@@ -40,6 +40,17 @@ class AccountToolsTests(unittest.TestCase):
 
     # ported from tests/test_mcp.py::Tools.test_tool_names
     def test_tool_names(self) -> None:
+        names = [spec.name for spec in tools(self.ctx)]
+        self.assertEqual(
+            names[:5],
+            [
+                "telegram_status",
+                "telegram_dialogs",
+                "telegram_search",
+                "telegram_history",
+                "telegram_info",
+            ],
+        )
         self.assertEqual(
             set(self.by_name),
             {
@@ -48,6 +59,8 @@ class AccountToolsTests(unittest.TestCase):
                 "telegram_search",
                 "telegram_history",
                 "telegram_info",
+                "telegram_folders",
+                "telegram_topics",
             },
         )
 
@@ -88,6 +101,15 @@ class AccountToolsTests(unittest.TestCase):
             ["search", "hello", "--limit", "50", "--only-private"],
         )
         self.assertEqual(self.by_name["telegram_info"].argv({"target": "@x"}), ["info", "@x"])
+        self.assertEqual(self.by_name["telegram_folders"].argv({}), ["folders"])
+        self.assertEqual(
+            self.by_name["telegram_topics"].argv({"target": "@forum"}),
+            ["topics", "@forum", "--limit", "50"],
+        )
+        self.assertEqual(
+            self.by_name["telegram_topics"].argv({"target": "@forum", "query": "bugs", "limit": 20}),
+            ["topics", "@forum", "--limit", "20", "--query", "bugs"],
+        )
 
 
 if __name__ == "__main__":

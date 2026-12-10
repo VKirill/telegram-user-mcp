@@ -11,16 +11,30 @@ from telegram_user_mcp.infrastructure.cli import (
     positive,
     wait_arg,
 )
+from telegram_user_mcp.infrastructure.errors import UserError
 
+from .models import WEBAPP_MODES, WEBAPP_PLATFORMS, parse_message_ids
 from .services import (
     ButtonService,
+    ChatActionsService,
+    DraftsService,
     EditService,
+    PollsService,
+    ReactionsService,
     ReadService,
     RichService,
     ScheduleService,
     SearchService,
     TranscribeService,
+    WebAppService,
 )
+
+
+def _message_ids_arg(value: str) -> list[int]:
+    try:
+        return parse_message_ids(value)
+    except UserError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 async def _run_rich(client: Any, args: Any, paths: Any, content: Any) -> None:
@@ -69,6 +83,78 @@ async def _run_read(client: Any, args: Any, paths: Any) -> None:
     from .gateway import MessagesGateway
 
     await ReadService(MessagesGateway(client)).read(args)
+
+
+async def _run_forward(client: Any, args: Any, paths: Any) -> None:
+    from .gateway import MessagesGateway
+
+    await ChatActionsService(MessagesGateway(client)).forward(args)
+
+
+async def _run_delete(client: Any, args: Any, paths: Any) -> None:
+    from .gateway import MessagesGateway
+
+    await ChatActionsService(MessagesGateway(client)).delete(args)
+
+
+async def _run_pin(client: Any, args: Any, paths: Any) -> None:
+    from .gateway import MessagesGateway
+
+    await ChatActionsService(MessagesGateway(client)).pin(args)
+
+
+async def _run_mark_read(client: Any, args: Any, paths: Any) -> None:
+    from .gateway import MessagesGateway
+
+    await ChatActionsService(MessagesGateway(client)).mark_read(args)
+
+
+async def _run_drafts(client: Any, args: Any, paths: Any) -> None:
+    from .gateway import MessagesGateway
+
+    await DraftsService(MessagesGateway(client)).list(args)
+
+
+async def _run_draft_save(client: Any, args: Any, paths: Any) -> None:
+    from .gateway import MessagesGateway
+
+    await DraftsService(MessagesGateway(client)).save(args)
+
+
+async def _run_react(client: Any, args: Any, paths: Any) -> None:
+    from .gateway import MessagesGateway
+
+    await ReactionsService(MessagesGateway(client)).react(args)
+
+
+async def _run_reactions(client: Any, args: Any, paths: Any) -> None:
+    from .gateway import MessagesGateway
+
+    await ReactionsService(MessagesGateway(client)).list(args)
+
+
+async def _run_poll_create(client: Any, args: Any, paths: Any) -> None:
+    from .gateway import MessagesGateway
+
+    await PollsService(MessagesGateway(client)).create(args)
+
+
+async def _run_poll_vote(client: Any, args: Any, paths: Any) -> None:
+    from .gateway import MessagesGateway
+
+    await PollsService(MessagesGateway(client)).vote(args)
+
+
+async def _run_poll_results(client: Any, args: Any, paths: Any) -> None:
+    from .gateway import MessagesGateway
+
+    await PollsService(MessagesGateway(client)).results(args)
+
+
+async def _run_open_webapp(client: Any, args: Any, paths: Any) -> None:
+    from .gateway import MessagesGateway
+
+    await WebAppService(MessagesGateway(client)).open(args)
 
 
 def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -236,3 +322,187 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         p.set_defaults(
             command_spec=CommandSpec(name=command, flow="messaging", run=_run_read)
         )
+
+    p = subparsers.add_parser(
+        "forward",
+        help="Forward messages between chats; dry-run unless --execute",
+    )
+    p.add_argument("from_target", help="Source chat: @username, chat ID, link, or me")
+    p.add_argument("to_target", help="Destination chat: @username, chat ID, link, or me")
+    p.add_argument(
+        "--message-ids",
+        type=_message_ids_arg,
+        required=True,
+        help="Comma-separated positive message IDs (max 100)",
+    )
+    p.add_argument("--silent", action="store_true")
+    p.add_argument("--drop-author", action="store_true")
+    p.add_argument("--drop-media-captions", action="store_true")
+    p.add_argument("--noforwards", action="store_true")
+    p.add_argument("--execute", action="store_true")
+    p.set_defaults(
+        command_spec=CommandSpec(name="forward", flow="messaging", run=_run_forward)
+    )
+
+    p = subparsers.add_parser(
+        "delete",
+        help="Delete messages in a chat; dry-run unless --execute",
+    )
+    p.add_argument("target", help="Chat: @username, chat ID, link, or me")
+    p.add_argument(
+        "--message-ids",
+        type=_message_ids_arg,
+        required=True,
+        help="Comma-separated positive message IDs (max 100)",
+    )
+    p.add_argument(
+        "--no-revoke",
+        action="store_false",
+        dest="revoke",
+        default=True,
+        help="Delete only for this account when supported",
+    )
+    p.add_argument("--execute", action="store_true")
+    p.set_defaults(
+        command_spec=CommandSpec(name="delete", flow="messaging", run=_run_delete)
+    )
+
+    p = subparsers.add_parser(
+        "pin",
+        help="Pin or unpin a message in a chat; dry-run unless --execute",
+    )
+    p.add_argument("target", help="Chat: @username, chat ID, link, or me")
+    p.add_argument("--message-id", type=positive, required=True)
+    p.add_argument("--unpin", action="store_true", help="Unpin instead of pinning")
+    p.add_argument("--notify", action="store_true", help="Notify chat members")
+    p.add_argument("--pm-oneside", action="store_true", help="Pin only for this account in PM")
+    p.add_argument("--execute", action="store_true")
+    p.set_defaults(
+        command_spec=CommandSpec(name="pin", flow="messaging", run=_run_pin)
+    )
+
+    p = subparsers.add_parser(
+        "mark-read",
+        help="Mark chat messages/mentions/reactions as read; dry-run unless --execute",
+    )
+    p.add_argument("target", help="Chat: @username, chat ID, link, or me")
+    p.add_argument("--max-id", type=positive, default=None)
+    p.add_argument("--clear-mentions", action="store_true")
+    p.add_argument("--clear-reactions", action="store_true")
+    p.add_argument("--execute", action="store_true")
+    p.set_defaults(
+        command_spec=CommandSpec(name="mark-read", flow="messaging", run=_run_mark_read)
+    )
+
+    p = subparsers.add_parser("drafts", help="List all cloud message drafts")
+    p.set_defaults(
+        command_spec=CommandSpec(name="drafts", flow="messaging", run=_run_drafts)
+    )
+
+    p = subparsers.add_parser(
+        "draft-save",
+        help="Save or clear a cloud draft in a chat; dry-run unless --execute",
+    )
+    p.add_argument("target", help="Chat: @username, chat ID, link, or me")
+    p.add_argument("--text", default=None, help="Draft message text")
+    p.add_argument("--clear", action="store_true", help="Clear the existing draft")
+    p.add_argument("--reply-to", type=positive, default=None)
+    p.add_argument("--no-webpage", action="store_true")
+    p.add_argument("--execute", action="store_true")
+    p.set_defaults(
+        command_spec=CommandSpec(name="draft-save", flow="messaging", run=_run_draft_save)
+    )
+
+    p = subparsers.add_parser(
+        "react",
+        help="Set or remove a reaction on a message; dry-run unless --execute",
+    )
+    p.add_argument("target", help="Chat: @username, chat ID, link, or me")
+    p.add_argument("--message-id", type=positive, required=True)
+    p.add_argument("--emoji", default=None, help="Reaction emoji")
+    p.add_argument("--remove", action="store_true", help="Remove your reaction")
+    p.add_argument("--big", action="store_true", help="Send with big animation")
+    p.add_argument("--execute", action="store_true")
+    p.set_defaults(
+        command_spec=CommandSpec(name="react", flow="messaging", run=_run_react)
+    )
+
+    p = subparsers.add_parser("reactions", help="List who reacted to a message")
+    p.add_argument("target", help="Chat: @username, chat ID, link, or me")
+    p.add_argument("--message-id", type=positive, required=True)
+    p.add_argument("--emoji", default=None, help="Filter by reaction emoji")
+    p.add_argument("--limit", type=positive, default=50)
+    p.set_defaults(
+        command_spec=CommandSpec(name="reactions", flow="messaging", run=_run_reactions)
+    )
+
+    p = subparsers.add_parser(
+        "poll-create",
+        help="Create a poll or quiz in a chat; dry-run unless --execute",
+    )
+    p.add_argument("target", help="Chat: @username, chat ID, link, or me")
+    p.add_argument("--question", required=True)
+    p.add_argument(
+        "--option",
+        action="append",
+        dest="options",
+        required=True,
+        help="Poll option text; repeat 2-10 times",
+    )
+    p.add_argument("--multiple-choice", action="store_true")
+    p.add_argument("--quiz", action="store_true")
+    p.add_argument("--correct-option", type=int, default=None)
+    p.add_argument("--public-voters", action="store_true")
+    p.add_argument("--silent", action="store_true")
+    p.add_argument("--execute", action="store_true")
+    p.set_defaults(
+        command_spec=CommandSpec(name="poll-create", flow="messaging", run=_run_poll_create)
+    )
+
+    p = subparsers.add_parser(
+        "poll-vote",
+        help="Vote in a poll; dry-run unless --execute",
+    )
+    p.add_argument("target", help="Chat: @username, chat ID, link, or me")
+    p.add_argument("--message-id", type=positive, required=True)
+    p.add_argument(
+        "--option-index",
+        type=int,
+        action="append",
+        dest="option_indices",
+        default=None,
+    )
+    p.add_argument(
+        "--option-text",
+        action="append",
+        dest="option_texts",
+        default=None,
+    )
+    p.add_argument("--execute", action="store_true")
+    p.set_defaults(
+        command_spec=CommandSpec(name="poll-vote", flow="messaging", run=_run_poll_vote)
+    )
+
+    p = subparsers.add_parser("poll-results", help="Fetch current results for a poll")
+    p.add_argument("target", help="Chat: @username, chat ID, link, or me")
+    p.add_argument("--message-id", type=positive, required=True)
+    p.set_defaults(
+        command_spec=CommandSpec(name="poll-results", flow="messaging", run=_run_poll_results)
+    )
+
+    p = subparsers.add_parser(
+        "open-webapp",
+        help="Open a Telegram Mini App (WebView); dry-run unless --execute",
+    )
+    p.add_argument("--mode", required=True, choices=list(WEBAPP_MODES))
+    p.add_argument("--bot", required=True, help="Bot @username or user ID")
+    p.add_argument("--peer", default=None, help="Chat context (@username, chat ID, or me)")
+    p.add_argument("--url", default=None, help="Mini App URL (button or simple mode)")
+    p.add_argument("--short-name", default=None, help="Bot app short name (app mode)")
+    p.add_argument("--start-param", default=None)
+    p.add_argument("--platform", default="web", choices=list(WEBAPP_PLATFORMS))
+    p.add_argument("--compact", action="store_true")
+    p.add_argument("--execute", action="store_true")
+    p.set_defaults(
+        command_spec=CommandSpec(name="open-webapp", flow="messaging", run=_run_open_webapp)
+    )

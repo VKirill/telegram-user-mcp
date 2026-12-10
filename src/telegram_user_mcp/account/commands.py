@@ -4,10 +4,18 @@ from __future__ import annotations
 import argparse
 from typing import Any
 
+from telegram_user_mcp import messaging
 from telegram_user_mcp.infrastructure.cli import CommandSpec, positive
 from telegram_user_mcp.infrastructure.telegram.client import create_client
 
-from .services import DialogsService, InfoService, LoginService, StatusService
+from .services import (
+    DialogsService,
+    FoldersService,
+    InfoService,
+    LoginService,
+    StatusService,
+    TopicsService,
+)
 
 
 async def _run_status(args: Any, paths: Any) -> None:
@@ -34,6 +42,21 @@ async def _run_info(client: Any, args: Any, paths: Any) -> None:
     await InfoService(AccountGateway(client)).info(args.target)
 
 
+async def _run_folders(client: Any, args: Any, paths: Any) -> None:
+    from .gateway import AccountGateway
+
+    await FoldersService(AccountGateway(client)).list()
+
+
+async def _run_topics(client: Any, args: Any, paths: Any) -> None:
+    from .gateway import AccountGateway
+
+    await TopicsService(
+        AccountGateway(client),
+        messaging.MessagesGateway(client),
+    ).list(args.target, query=args.query, limit=args.limit)
+
+
 def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """Register account subcommands on the root CLI parser."""
     subparsers.add_parser("status").set_defaults(
@@ -58,4 +81,14 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     info_parser.add_argument("target", help="t.me link, @username, chat ID, or me")
     info_parser.set_defaults(
         command_spec=CommandSpec(name="info", flow="authorized", run=_run_info)
+    )
+    subparsers.add_parser("folders").set_defaults(
+        command_spec=CommandSpec(name="folders", flow="authorized", run=_run_folders)
+    )
+    topics_parser = subparsers.add_parser("topics")
+    topics_parser.add_argument("target", help="t.me link, @username, or chat ID of a forum")
+    topics_parser.add_argument("--query", default=None, help="Filter topics by title substring")
+    topics_parser.add_argument("--limit", type=positive, default=50)
+    topics_parser.set_defaults(
+        command_spec=CommandSpec(name="topics", flow="authorized", run=_run_topics)
     )

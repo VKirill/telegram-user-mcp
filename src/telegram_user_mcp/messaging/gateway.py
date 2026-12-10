@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import logging
 import re
 import sys
 from datetime import datetime, timezone
@@ -13,6 +12,7 @@ import asyncio
 from telethon import errors, events, functions, types, utils
 
 from ..infrastructure.errors import UserError
+from ..infrastructure.logging import get_logger
 from .models import (
     WHEN_ONLINE,
     message_text,
@@ -20,7 +20,7 @@ from .models import (
     schedule_label,
 )
 
-log = logging.getLogger(__name__)
+log = get_logger(__name__)
 
 
 def _target_kind(target, entity) -> str:
@@ -155,6 +155,80 @@ def rpc_code(exc):
     return re.sub(r'(?<!^)(?=[A-Z])', '_', name).upper()
 
 
+def _entity_summary(entity) -> dict:
+    name = (
+        getattr(entity, 'title', None)
+        or ' '.join(
+            filter(None, (getattr(entity, 'first_name', None), getattr(entity, 'last_name', None)))
+        )
+        or None
+    )
+    return {
+        'id': getattr(entity, 'id', None),
+        'name': name,
+        'username': getattr(entity, 'username', None),
+    }
+
+
+def _as_input_user(entity):
+    if hasattr(entity, 'SUBCLASS_OF_ID') or isinstance(
+        entity, (types.User, types.InputPeerUser, types.InputPeerSelf, types.UserFull)
+    ):
+        try:
+            return utils.get_input_user(entity)
+        except TypeError as exc:
+            raise UserError('Bot target must be a bot or user account') from exc
+    return entity
+
+
+def _text_with_entities_str(value) -> str:
+    if isinstance(value, str):
+        return value
+    return getattr(value, 'text', None) or ''
+
+
+def _extract_poll_results(result, poll_answers=None) -> dict:
+    updates = getattr(result, 'updates', None)
+    if updates is None:
+        updates = [result] if isinstance(result, types.UpdateMessagePoll) else []
+    poll_update = next((u for u in updates if isinstance(u, types.UpdateMessagePoll)), None)
+    if poll_update is None:
+        return {'results': [], 'total_voters': 0}
+
+    poll_obj = getattr(poll_update, 'poll', None)
+    option_text_map: dict[bytes, str] = {}
+    if poll_obj is not None and getattr(poll_obj, 'answers', None):
+        option_text_map = {
+            bytes(a.option): _text_with_entities_str(a.text) for a in poll_obj.answers
+        }
+    elif poll_answers:
+        for a in poll_answers:
+            opt = a['option'] if isinstance(a, dict) else a.option
+            txt = a['text'] if isinstance(a, dict) else _text_with_entities_str(a.text)
+            option_text_map[bytes(opt)] = txt
+
+    res = poll_update.results
+    rows = []
+    for item in getattr(res, 'results', None) or []:
+        opt_bytes = bytes(item.option)
+        rows.append(
+            {
+                'option': opt_bytes.decode('utf-8', errors='replace'),
+                'text': option_text_map.get(opt_bytes),
+                'voters': item.voters,
+                'chosen': bool(item.chosen),
+                'correct': item.correct,
+            }
+        )
+    return {
+        'poll_id': poll_update.poll_id,
+        'total_voters': getattr(res, 'total_voters', None),
+        'can_view_stats': getattr(res, 'can_view_stats', None),
+        'solution': getattr(res, 'solution', None),
+        'results': rows,
+    }
+
+
 def _wrap(client, raw, result):
     """Give a raw TL message the Telethon helpers (file, chat_id) used by message_record."""
     entities = {
@@ -223,10 +297,14 @@ class MessagesGateway:
     async def edit_message(self, peer, message_id, text, **kwargs):
         return await self._client.edit_message(peer, message_id, text, **kwargs)
 
-    async def send_message(self, peer, text, **kwargs):
+    async def send_message(self, peer, text, *, reply_to=None, **kwargs):
+        if reply_to is not None:
+            kwargs['reply_to'] = reply_to
         return await self._client.send_message(peer, text, **kwargs)
 
-    async def send_file(self, peer, file, **kwargs):
+    async def send_file(self, peer, file, *, reply_to=None, **kwargs):
+        if reply_to is not None:
+            kwargs['reply_to'] = reply_to
         return await self._client.send_file(peer, file, **kwargs)
 
     def is_user(self, entity) -> bool:
@@ -386,3 +464,295 @@ class MessagesGateway:
     async def iter_dialogs(self, **kwargs):
         async for dialog in self._client.iter_dialogs(**kwargs):
             yield dialog
+
+    async def forward_messages(
+        self,
+        to_peer,
+        from_peer,
+        message_ids,
+        *,
+        silent=False,
+        drop_author=False,
+        drop_media_captions=False,
+        noforwards=False,
+    ):
+        log.debug('forward_messages count=%d', len(message_ids))
+        return await self._client(
+            functions.messages.ForwardMessagesRequest(
+                from_peer=from_peer,
+                id=list(message_ids),
+                to_peer=to_peer,
+                silent=silent or None,
+                drop_author=drop_author or None,
+                drop_media_captions=drop_media_captions or None,
+                noforwards=noforwards or None,
+            )
+        )
+
+    async def delete_messages(self, peer, message_ids, *, revoke=True):
+        log.debug('delete_messages count=%d revoke=%s', len(message_ids), revoke)
+        return await self._client.delete_messages(peer, list(message_ids), revoke=revoke)
+
+    async def pin_message(self, peer, message_id, *, notify=False, pm_oneside=False):
+        log.debug('pin_message id=%d', message_id)
+        return await self._client(
+            functions.messages.UpdatePinnedMessageRequest(
+                peer=peer,
+                id=message_id,
+                silent=(not notify) or None,
+                pm_oneside=pm_oneside or None,
+            )
+        )
+
+    async def unpin_message(self, peer, message_id, *, notify=False):
+        log.debug('unpin_message id=%d', message_id)
+        return await self._client(
+            functions.messages.UpdatePinnedMessageRequest(
+                peer=peer,
+                id=message_id,
+                silent=(not notify) or None,
+                unpin=True,
+            )
+        )
+
+    async def mark_read(
+        self,
+        peer,
+        *,
+        max_id=None,
+        clear_mentions=False,
+        clear_reactions=False,
+    ):
+        log.debug('mark_read max_id=%s', max_id)
+        return await self._client.send_read_acknowledge(
+            peer,
+            max_id=max_id,
+            clear_mentions=clear_mentions,
+            clear_reactions=clear_reactions,
+        )
+
+    async def get_all_drafts(self) -> list[dict]:
+        result = await self._client(functions.messages.GetAllDraftsRequest())
+        updates = getattr(result, 'updates', None)
+        if updates is None:
+            updates = [result] if isinstance(result, types.UpdateDraftMessage) else []
+        drafts: list[dict] = []
+        for u in updates:
+            if not isinstance(u, types.UpdateDraftMessage):
+                continue
+            if not isinstance(u.draft, types.DraftMessage):
+                continue
+            reply_to_obj = getattr(u.draft, 'reply_to', None)
+            drafts.append(
+                {
+                    'chat_id': utils.get_peer_id(u.peer),
+                    'text': u.draft.message,
+                    'date': u.draft.date,
+                    'reply_to_msg_id': getattr(reply_to_obj, 'reply_to_msg_id', None),
+                    'no_webpage': bool(getattr(u.draft, 'no_webpage', False)),
+                }
+            )
+        log.debug('get_all_drafts count=%d', len(drafts))
+        return drafts
+
+    async def save_draft(self, peer, message, *, reply_to=None, no_webpage=False):
+        log.debug('save_draft chars=%d', len(message))
+        return await self._client(
+            functions.messages.SaveDraftRequest(
+                peer=peer,
+                message=message,
+                no_webpage=no_webpage or None,
+                reply_to=types.InputReplyToMessage(reply_to) if reply_to else None,
+            )
+        )
+
+    async def send_reaction(self, peer, message_id, *, emoji=None, remove=False, big=False):
+        log.debug('send_reaction id=%d remove=%s', message_id, remove)
+        return await self._client(
+            functions.messages.SendReactionRequest(
+                peer=peer,
+                msg_id=message_id,
+                big=big or None,
+                reaction=[] if remove else [types.ReactionEmoji(emoticon=emoji)],
+            )
+        )
+
+    async def get_reactions_list(self, peer, message_id, *, emoji=None, limit=50) -> dict:
+        result = await self._client(
+            functions.messages.GetMessageReactionsListRequest(
+                peer=peer,
+                id=message_id,
+                limit=limit,
+                reaction=types.ReactionEmoji(emoticon=emoji) if emoji else None,
+            )
+        )
+        entities = {
+            utils.get_peer_id(e): _entity_summary(e)
+            for e in list(getattr(result, 'users', [])) + list(getattr(result, 'chats', []))
+        }
+        items: list[dict] = []
+        for item in getattr(result, 'reactions', []):
+            pid = utils.get_peer_id(item.peer_id)
+            if isinstance(item.reaction, types.ReactionEmoji):
+                reaction_str = item.reaction.emoticon
+            elif isinstance(item.reaction, types.ReactionCustomEmoji):
+                reaction_str = f'custom:{item.reaction.document_id}'
+            elif isinstance(item.reaction, types.ReactionPaid):
+                reaction_str = 'paid'
+            else:
+                reaction_str = type(item.reaction).__name__
+            entry = {
+                'peer_id': pid,
+                'reaction': reaction_str,
+                'date': item.date,
+                'big': bool(item.big),
+                'unread': bool(item.unread),
+                'my': bool(item.my),
+            }
+            if pid in entities:
+                entry['sender'] = entities[pid]
+            items.append(entry)
+        log.debug('get_reactions_list id=%d count=%d', message_id, len(items))
+        return {
+            'count': getattr(result, 'count', len(items)),
+            'reactions': items,
+            'next_offset': getattr(result, 'next_offset', None),
+        }
+
+    def poll_info(self, m) -> dict | None:
+        media = getattr(m, 'media', None)
+        if not isinstance(media, types.MessageMediaPoll):
+            return None
+        poll = media.poll
+        return {
+            'id': poll.id,
+            'hash': getattr(poll, 'hash', 0),
+            'question': _text_with_entities_str(poll.question),
+            'closed': bool(getattr(poll, 'closed', False)),
+            'public_voters': bool(getattr(poll, 'public_voters', False)),
+            'multiple_choice': bool(getattr(poll, 'multiple_choice', False)),
+            'quiz': bool(getattr(poll, 'quiz', False)),
+            'answers': [
+                {
+                    'text': _text_with_entities_str(a.text),
+                    'option': bytes(a.option),
+                }
+                for a in (poll.answers or [])
+            ],
+        }
+
+    async def create_poll(
+        self,
+        peer,
+        question,
+        options,
+        *,
+        multiple_choice=False,
+        quiz=False,
+        correct_option=None,
+        public_voters=False,
+        silent=False,
+    ):
+        poll = types.Poll(
+            id=0,
+            question=types.TextWithEntities(text=question, entities=[]),
+            answers=[
+                types.PollAnswer(
+                    text=types.TextWithEntities(text=opt, entities=[]),
+                    option=str(i).encode('utf-8'),
+                )
+                for i, opt in enumerate(options)
+            ],
+            hash=0,
+            public_voters=public_voters or None,
+            multiple_choice=multiple_choice or None,
+            quiz=quiz or None,
+        )
+        media = types.InputMediaPoll(
+            poll=poll,
+            correct_answers=[correct_option] if (quiz and correct_option is not None) else None,
+        )
+        log.debug('create_poll options=%d quiz=%s', len(options), quiz)
+        return await self._client.send_file(peer, media, silent=silent or None)
+
+    async def vote_poll(self, peer, message_id, options_bytes) -> dict:
+        log.debug('vote_poll id=%d choices=%d', message_id, len(options_bytes))
+        result = await self._client(
+            functions.messages.SendVoteRequest(
+                peer=peer,
+                msg_id=message_id,
+                options=list(options_bytes),
+            )
+        )
+        return _extract_poll_results(result)
+
+    async def get_poll_results(self, peer, message_id, poll_hash=0) -> dict:
+        log.debug('get_poll_results id=%d', message_id)
+        result = await self._client(
+            functions.messages.GetPollResultsRequest(
+                peer=peer,
+                msg_id=message_id,
+                poll_hash=poll_hash,
+            )
+        )
+        return _extract_poll_results(result)
+
+    async def open_webapp(
+        self,
+        *,
+        mode,
+        bot,
+        peer=None,
+        url=None,
+        short_name=None,
+        start_param=None,
+        platform='web',
+        compact=False,
+    ) -> dict:
+        bot_input = await self._client.get_input_entity(bot)
+        if mode == 'button':
+            request = functions.messages.RequestWebViewRequest(
+                peer=peer,
+                bot=bot_input,
+                platform=platform,
+                url=url,
+                start_param=start_param,
+                compact=compact or None,
+            )
+        elif mode == 'main':
+            request = functions.messages.RequestMainWebViewRequest(
+                peer=peer,
+                bot=bot_input,
+                platform=platform,
+                start_param=start_param,
+                compact=compact or None,
+            )
+        elif mode == 'app':
+            request = functions.messages.RequestAppWebViewRequest(
+                peer=peer,
+                app=types.InputBotAppShortName(
+                    bot_id=_as_input_user(bot_input),
+                    short_name=short_name,
+                ),
+                platform=platform,
+                start_param=start_param,
+                compact=compact or None,
+            )
+        elif mode == 'simple':
+            request = functions.messages.RequestSimpleWebViewRequest(
+                bot=bot_input,
+                platform=platform,
+                url=url,
+                start_param=start_param,
+                compact=compact or None,
+            )
+        else:
+            raise UserError(f'Unsupported Mini App mode: {mode}')
+
+        log.debug('open_webapp mode=%s platform=%s', mode, platform)
+        res = await self._client(request)
+        return {
+            'url': res.url,
+            'query_id': getattr(res, 'query_id', None),
+            'fullsize': getattr(res, 'fullsize', None),
+        }

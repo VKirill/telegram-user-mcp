@@ -23,3 +23,17 @@ class AccountCommandsTests(unittest.TestCase):
         info_args = parser.parse_args(["info", "@durov"])
         self.assertEqual(info_args.command_spec.flow, "authorized")
         self.assertEqual(info_args.target, "@durov")
+
+        folders_args = parser.parse_args(["folders"])
+        self.assertEqual(folders_args.command_spec.flow, "authorized")
+        self.assertEqual(folders_args.command, "folders")
+
+        topics_args = parser.parse_args(["topics", "@myforum", "--query", "bugs", "--limit", "25"])
+        self.assertEqual(topics_args.command_spec.flow, "authorized")
+        self.assertEqual(topics_args.target, "@myforum")
+        self.assertEqual(topics_args.query, "bugs")
+        self.assertEqual(topics_args.limit, 25)
+
+        topics_default_args = parser.parse_args(["topics", "@myforum"])
+        self.assertIsNone(topics_default_args.query)
+        self.assertEqual(topics_default_args.limit, 50)

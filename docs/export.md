@@ -20,6 +20,8 @@ curl -fsS -H "Authorization: Bearer $TOKEN" -o export.zip "<archive_url>"
 | `after`, `before` | Limit to a period (ISO dates; no offset = UTC) |
 | `archive: false` | No zip; fetch `result.json` and files one by one from `files_dir_url` |
 | `keep_files: true` | Keep `files/` next to the zip |
+| `transcribe: true` | Add Telegram's transcription to voice and video messages (stops if free weekly quota is exhausted) |
+| `webhook_url` | Optional allowlisted `http(s)` URL (`TG_WEBHOOK_ALLOW_HOSTS`) to receive `export.done`, `export.failed`, or `export.cancelled` when the job finishes |
 
 `result.json` layout:
 
@@ -42,9 +44,12 @@ curl -fsS -H "Authorization: Bearer $TOKEN" -o export.zip "<archive_url>"
 
 The file is written as a stream, so even a cancelled or failed export leaves valid JSON (`summary.complete` is `false`). A failed attachment is recorded as `"error"` and the export goes on. Flood waits up to 15 minutes are slept through automatically. Exports are deleted with the rest of the outbox after `TG_OUTBOX_TTL_HOURS`; a running export is never purged. Restarting the server stops a running export (status `interrupted`): start a new one.
 
+When `webhook_url` is set, the URL is validated against `TG_WEBHOOK_ALLOW_HOSTS` before the job starts. On completion, the exporter sends `export.done`, `export.failed`, or `export.cancelled` with job metadata (`job`, `status`, `chat`, `messages`, `files`, `bytes`, `started_at`, `finished_at`, `error`, plus `result_url`/`archive_url` in HTTP mode or `result_path`/`archive_path` in local mode) and records the delivery outcome under `webhook_delivery` in `progress.json` without failing the export if webhook delivery fails.
+
 From the command line: `venv/bin/python client/tg.py export @some_channel --job-dir /tmp/export --media none`.
 
 ## See Also
 
 - [Tools](tools.md) — Every tool, targets, files, scheduling, transcription, skills
+- [Webhooks](webhooks.md) — Multi-level webhooks, signing, allowlists, and delivery history
 - [Configuration](configuration.md) — Environment variables

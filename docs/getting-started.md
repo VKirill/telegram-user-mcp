@@ -59,6 +59,11 @@ curl -s http://127.0.0.1:12020/health                                  # {"ok": 
 
 As a service: on Linux [`examples/systemd/telegram-user-mcp@.service`](../examples/systemd/telegram-user-mcp@.service) (`systemctl enable --now telegram-user-mcp@main`; it runs as user `telegram` from `/opt/telegram-user-mcp`, so create that user and `chown -R` the folder to it, or edit the paths). On macOS [`examples/launchd/telegram-user-mcp.plist`](../examples/launchd/telegram-user-mcp.plist) (replace `INSTALL_DIR`, then `launchctl bootstrap`, as its comment says). When agents connect from other machines, set `TG_MCP_HOST` to a private VPN address and `TG_MCP_PUBLIC_URL` to the address they use, so `download_url` links point there.
 
+### Optional: triggers, webhooks, and inbound hooks
+
+- **Outbound webhooks and schedules:** Set `TG_WEBHOOK_ALLOW_HOSTS` (plus `TG_WEBHOOK_SECRET` or `TG_WEBHOOK_SECRET_FILE` for HMAC signing) for both `tg_mcp_http.py` (job callbacks and `telegram_webhook_*`) and `tg_triggers.py` (realtime events and scheduled digests). On Linux, enable [`examples/systemd/telegram-user-triggers@.service`](../examples/systemd/telegram-user-triggers@.service) alongside `triggers/<account>.json` (see [`examples/triggers.example.json`](../examples/triggers.example.json)).
+- **Inbound HTTP hooks (`POST /hooks/<name>`):** In HTTP mode, `tg_mcp_http.py` accepts authenticated external webhooks defined in `TG_INBOUND_HOOKS_FILE` (`triggers/<account>.inbound.json`, see [`examples/inbound-hooks.example.json`](../examples/inbound-hooks.example.json)). Keep the config file mode `0o600` and supply each hook's secret via `secret_env` or `secret_file` (separate from `TG_MCP_TOKEN`). See [Webhooks](webhooks.md).
+
 ## Connect a client
 
 Any MCP client with streamable-HTTP support and custom headers works, for example [`examples/mcp-client.json`](../examples/mcp-client.json):
@@ -98,5 +103,6 @@ After `git pull`, you do not need to reinstall dependencies. If you keep per-acc
 ## See Also
 
 - [Set Up with an AI Agent](agent-setup.md) — Copy-paste prompt that makes your agent install everything
+- [Webhooks](webhooks.md) — Multi-level webhooks, scheduled digests, inbound HTTP hooks
 - [Configuration](configuration.md) — Environment variables
 - [Tools](tools.md) — Every tool, targets, files, scheduling, transcription, skills

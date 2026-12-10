@@ -65,6 +65,14 @@ class OutboxTests(unittest.TestCase):
             _args(url="file:///etc/passwd"),
             _args(target="https://t.me/x/5", text="hi"),
             _args(file=["a.mp4", "a.mp4"], voice=True),
+            _args(file=["a.mp4"], video_note=True, voice=True),
+            _args(file=["a.mp4"], video_note=True, as_document=True),
+            _args(text="hi", video_note=True),
+            _args(file=["a.mp4", "a.mp4"], video_note=True),
+            _args(text="hi", reply_to=0),
+            _args(text="hi", reply_to=-5),
+            _args(text="hi", reply_to=True),
+            _args(text="hi", reply_to="12"),
         ]
         for a in cases:
             with self.subTest(a=a):
@@ -77,6 +85,17 @@ class OutboxTests(unittest.TestCase):
         self.assertEqual(
             validate_send(_args(url="https://example.com/a.mp4"), self.box),
             ([], None),
+        )
+
+    def test_video_note_and_reply_to_valid_with_debug_log(self) -> None:
+        with self.assertLogs("telegram_user_mcp.files.services", level="DEBUG") as cm:
+            files, thumb = validate_send(
+                _args(file=["a.mp4"], video_note=True, reply_to=123), self.box
+            )
+        self.assertEqual(files, [(self.box / "a.mp4").resolve()])
+        self.assertIsNone(thumb)
+        self.assertTrue(
+            any("send validated files=1 video_note=True reply_to=123" in m for m in cm.output)
         )
 
 
@@ -199,6 +218,200 @@ class SendStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("forwarding protection", res_dropped["warning"])
         res_kept = await self._send_with_schedule([77], True)
         self.assertNotIn("warning", res_kept)
+
+    def _make_gateway(self, send_message_ret=None, send_file_ret=None) -> SimpleNamespace:
+        return SimpleNamespace(
+            resolve=AsyncMock(return_value=("peer", None, None)),
+            get_entity=AsyncMock(
+                return_value=SimpleNamespace(
+                    id=1, username="u", bot=False, first_name="A", last_name=None
+                )
+            ),
+            is_user=lambda _e: True,
+            send_overrides=lambda _o: contextlib.nullcontext(),
+            send_message=AsyncMock(return_value=send_message_ret),
+            send_file=AsyncMock(return_value=send_file_ret),
+        )
+
+    async def test_dry_run_includes_video_note_and_reply_to(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            private = tmp / "private"
+            private.mkdir()
+            outbox = tmp / "outbox"
+            outbox.mkdir()
+            video = outbox / "circle.mp4"
+            video.write_bytes(b"mp4")
+            gw = self._make_gateway()
+            svc = SendService(gw, private=private, outbox=outbox)
+            args = SimpleNamespace(
+                target="@u",
+                text=None,
+                url=None,
+                execute=False,
+                at=None,
+                repeat=None,
+                protect=False,
+                silent=False,
+                as_document=False,
+                voice=False,
+                video_note=True,
+                reply_to=42,
+                delete_after=False,
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                await svc.send(args, [video], None)
+            payload = json.loads(buf.getvalue().strip())
+            self.assertTrue(payload["dry_run"])
+            self.assertTrue(payload["video_note"])
+            self.assertEqual(payload["reply_to"], 42)
+            gw.send_file.assert_not_called()
+
+    async def test_video_note_send_passes_flags_reports_kind_and_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            private = tmp / "private"
+            private.mkdir()
+            outbox = tmp / "outbox"
+            outbox.mkdir()
+            video = outbox / "circle.mp4"
+            video.write_bytes(b"mp4")
+            sent_msg = SimpleNamespace(
+                id=101,
+                chat_id=1,
+                date=None,
+                voice=None,
+                video_note=True,
+                video=True,
+                gif=None,
+                photo=None,
+                document=True,
+                file=SimpleNamespace(
+                    name="circle.mp4", size=3, mime_type="video/mp4", duration=5
+                ),
+            )
+            gw = self._make_gateway(send_file_ret=sent_msg)
+            svc = SendService(gw, private=private, outbox=outbox)
+            secret_caption = "TOP_SECRET_CAPTION_TEXT"
+            args = SimpleNamespace(
+                target="@u",
+                text=secret_caption,
+                url=None,
+                execute=True,
+                at=None,
+                repeat=None,
+                protect=False,
+                silent=False,
+                as_document=False,
+                voice=False,
+                video_note=True,
+                reply_to=55,
+                delete_after=False,
+            )
+            buf = io.StringIO()
+            with self.assertLogs("telegram_user_mcp.files.services", level="INFO") as cm:
+                with contextlib.redirect_stdout(buf):
+                    await svc.send(args, [video], None)
+            payload = json.loads(buf.getvalue().strip())
+            self.assertEqual(payload["status"], "verified")
+            self.assertTrue(payload["video_note"])
+            self.assertEqual(payload["reply_to"], 55)
+            self.assertEqual(payload["messages"][0]["kind"], "video_note")
+            receipt_data = json.loads(Path(payload["receipt"]).read_text())
+            self.assertTrue(receipt_data["video_note"])
+            self.assertEqual(receipt_data["reply_to"], 55)
+            gw.send_file.assert_awaited_once_with(
+                "peer",
+                str(video),
+                caption=secret_caption,
+                force_document=False,
+                supports_streaming=True,
+                thumb=None,
+                voice_note=False,
+                video_note=True,
+                reply_to=55,
+                silent=None,
+                schedule=None,
+                attributes=None,
+            )
+            self.assertTrue(
+                any(
+                    "send executed status=verified messages=1 files=1 video_note=True" in m
+                    for m in cm.output
+                )
+            )
+            self.assertFalse(any(secret_caption in m for m in cm.output))
+
+    async def test_reply_to_passed_for_text_and_album_sends(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            private = tmp / "private"
+            private.mkdir()
+            outbox = tmp / "outbox"
+            outbox.mkdir()
+            f1 = outbox / "a.jpg"
+            f2 = outbox / "b.jpg"
+            f1.write_bytes(b"1")
+            f2.write_bytes(b"2")
+
+            gw_text = self._make_gateway(send_message_ret=SimpleNamespace(id=201, file=None))
+            svc_text = SendService(gw_text, private=private, outbox=outbox)
+            args_text = SimpleNamespace(
+                target="@u",
+                text="hello",
+                url=None,
+                execute=True,
+                at=None,
+                repeat=None,
+                protect=False,
+                silent=False,
+                as_document=False,
+                voice=False,
+                video_note=False,
+                reply_to=77,
+                delete_after=False,
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                await svc_text.send(args_text, [], None)
+            gw_text.send_message.assert_awaited_once_with(
+                "peer", "hello", reply_to=77, silent=None, schedule=None
+            )
+
+            gw_album = self._make_gateway(
+                send_file_ret=[
+                    SimpleNamespace(id=301, file=None, photo=True),
+                    SimpleNamespace(id=302, file=None, photo=True),
+                ]
+            )
+            svc_album = SendService(gw_album, private=private, outbox=outbox)
+            args_album = SimpleNamespace(
+                target="@u",
+                text="cap",
+                url=None,
+                execute=True,
+                at=None,
+                repeat=None,
+                protect=False,
+                silent=False,
+                as_document=False,
+                voice=False,
+                video_note=False,
+                reply_to=88,
+                delete_after=False,
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                await svc_album.send(args_album, [f1, f2], None)
+            gw_album.send_file.assert_awaited_once_with(
+                "peer",
+                [str(f1), str(f2)],
+                caption=["cap", ""],
+                force_document=False,
+                supports_streaming=True,
+                reply_to=88,
+                silent=None,
+                schedule=None,
+            )
 
 
 class DownloadServiceTests(unittest.IsolatedAsyncioTestCase):

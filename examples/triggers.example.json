@@ -1,10 +1,20 @@
-[
-  {
-    "name": "youtube-from-friend",
-    "from_ids": [123456789],
-    "private_only": true,
-    "pattern": "(?:https?://)?(?:(?:www|m|music)\\.)?(?:youtube\\.com/(?:watch\\?(?:\\S*&)?v=|shorts/|live/)|youtu\\.be/)[A-Za-z0-9_-]{6,}",
-    "argv": ["/usr/local/bin/my-downloader", "--from-telegram"],
-    "on_start": false
-  }
-]
+{
+  "rules": [
+    {
+      "name": "youtube-from-friend",
+      "enabled": true,
+      "events": ["message"],
+      "from_ids": [123456789],
+      "private_only": true,
+      "pattern": "(?:https?://)?(?:(?:www|m|music)\\.)?(?:youtube\\.com/(?:watch\\?(?:\\S*&)?v=|shorts/|live/)|youtu\\.be/)[A-Za-z0-9_-]{6,}",
+      "argv": ["/usr/local/bin/my-downloader", "--from-telegram"],
+      "webhook": {
+        "url": "https://hooks.example.com/telegram/youtube",
+        "secret_env": "MY_WEBHOOK_SECRET",
+        "payload_mode": "metadata"
+      },
+      "on_start": false
+    }
+  ],
+  "schedules": []
+}

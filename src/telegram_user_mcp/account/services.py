@@ -25,7 +25,9 @@ from .models import (
     PasswordInvalid,
     PasswordNeeded,
     mask_phone,
+    normalize_topic_query,
     validate_api_credentials,
+    validate_topics_limit,
 )
 
 DEFAULT_CREDENTIAL_KEYS: tuple[str, ...] = ("TG_API_ID", "TG_API_HASH", "TG_PHONE")
@@ -330,3 +332,85 @@ class InfoService:
                 "topic_id": topic,
             }
         )
+
+
+class FoldersService:
+    """List Telegram chat folders and resolve folder chat IDs."""
+
+    def __init__(self, gateway: AccountGateway) -> None:
+        self._gateway = gateway
+        self._log = get_logger(__name__)
+
+    async def list(self) -> list[dict[str, Any]]:
+        """Fetch dialog filters, emit each record and summary, and return the list."""
+        records = await self._gateway.get_dialog_filters()
+        for record in records:
+            emit(record)
+        emit({"folders": len(records)})
+        self._log.info("folders listed count=%d", len(records))
+        return records
+
+    async def resolve_folder_chat_ids(self, folder_name: str) -> set[int]:
+        """Resolve a folder by title (case-insensitive) or string ID into included minus excluded peer IDs."""
+        needle = str(folder_name).strip()
+        if not needle:
+            raise UserError("Folder name must not be empty")
+        needle_lower = needle.lower()
+        records = await self._gateway.get_dialog_filters()
+
+        matched: dict[str, Any] | None = None
+        for record in records:
+            title = str(record.get("title") or "").strip()
+            if title and title.lower() == needle_lower:
+                matched = record
+                break
+        if matched is None:
+            for record in records:
+                folder_id = record.get("id")
+                if folder_id is not None and str(folder_id) == needle:
+                    matched = record
+                    break
+        if matched is None:
+            raise UserError(f"Chat folder not found: {folder_name}")
+
+        include_ids = {int(peer_id) for peer_id in matched.get("include_peer_ids") or ()}
+        exclude_ids = {int(peer_id) for peer_id in matched.get("exclude_peer_ids") or ()}
+        resolved = include_ids - exclude_ids
+        self._log.info(
+            "folder resolved id=%s chats=%d",
+            matched.get("id"),
+            len(resolved),
+        )
+        return resolved
+
+
+class TopicsService:
+    """List forum topics in a supergroup/forum chat."""
+
+    def __init__(self, gateway: AccountGateway, messages: Any) -> None:
+        self._gateway = gateway
+        self._messages = messages
+        self._log = get_logger(__name__)
+
+    async def list(
+        self,
+        target: str,
+        *,
+        query: str | None = None,
+        limit: int = 50,
+    ) -> None:
+        """Resolve a forum peer, fetch its topics, and emit each topic plus summary."""
+        validated_limit = validate_topics_limit(limit)
+        normalized_query = normalize_topic_query(query)
+        peer, _, _ = await self._messages.resolve(target)
+        result = await self._gateway.get_forum_topics(
+            peer,
+            query=normalized_query,
+            limit=validated_limit,
+        )
+        topics = list(result.get("topics") or ())
+        for topic in topics:
+            emit(topic)
+        count = int(result.get("count", len(topics)))
+        emit({"count": count, "returned": len(topics)})
+        self._log.info("topics listed count=%d returned=%d", count, len(topics))

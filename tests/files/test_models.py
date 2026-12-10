@@ -3,7 +3,14 @@ from __future__ import annotations
 
 import unittest
 
-from telegram_user_mcp.files.models import MAX_ALBUM, MAX_FILE_BYTES, check_url, safe_name
+from telegram_user_mcp.files.models import (
+    MAX_ALBUM,
+    MAX_FILE_BYTES,
+    check_url,
+    safe_name,
+    validate_reply_to,
+    validate_send_media_flags,
+)
 from telegram_user_mcp.infrastructure.errors import UserError
 
 
@@ -28,6 +35,28 @@ class FilesModelsTests(unittest.TestCase):
         self.assertEqual(safe_name(None, "fallback"), "fallback")
         long_name = "a" * 200 + ".txt"
         self.assertLessEqual(len(safe_name(long_name, "fallback")), 120)
+
+    def test_validate_reply_to(self) -> None:
+        self.assertIsNone(validate_reply_to(None))
+        self.assertEqual(validate_reply_to(1), 1)
+        self.assertEqual(validate_reply_to(999), 999)
+        for bad in (0, -1, True, False, "42", 1.5):
+            with self.subTest(bad=bad):
+                with self.assertRaises(UserError):
+                    validate_reply_to(bad)
+
+    def test_validate_send_media_flags(self) -> None:
+        validate_send_media_flags(count=1, video_note=True)
+        cases = [
+            dict(count=1, video_note=True, voice=True),
+            dict(count=1, video_note=True, as_document=True),
+            dict(count=0, video_note=True),
+            dict(count=2, video_note=True),
+        ]
+        for kw in cases:
+            with self.subTest(kw=kw):
+                with self.assertRaises(UserError):
+                    validate_send_media_flags(**kw)
 
 
 if __name__ == "__main__":

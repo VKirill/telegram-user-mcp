@@ -12,8 +12,9 @@ import urllib.request
 from pathlib import Path
 
 from telegram_user_mcp.export.tools import is_active_job
-from telegram_user_mcp.infrastructure.mcp.http import Server, make_handler
+from telegram_user_mcp.infrastructure.mcp.http import MAX_RPC_BYTES, Server, make_handler
 from telegram_user_mcp.infrastructure.outbox import purge_outbox
+from telegram_user_mcp.infrastructure.webhooks import sign_payload
 from telegram_user_mcp.server_app import build_app
 
 
@@ -137,6 +138,94 @@ class HTTPTests(unittest.TestCase):
 
         purge_outbox(self.outbox, self.ttl_seconds, keep=is_active_job)
         self.assertTrue(old_attachment.exists())
+
+    def test_hooks_return_404_when_hook_handler_not_configured(self):
+        status, body = self.req("POST", "/hooks/deploy", {"message": "hi"}, token=None)
+        self.assertEqual(status, 404)
+        self.assertEqual(json.loads(body), {"error": "not found"})
+
+    def test_hooks_endpoint_bypasses_mcp_token_and_validates_name(self):
+        seen: list[tuple[str, str, bytes]] = []
+
+        def fake_hook(name, headers, raw_body):
+            seen.append((name, headers.get("X-Hook-Secret", ""), raw_body))
+            if headers.get("X-Hook-Secret") != "hook-only-secret":
+                return 401, {"error": "unauthorized"}
+            return 200, {"ok": True, "hook": name}
+
+        handler = make_handler(
+            app=self.app,
+            outbox=self.outbox,
+            token="mcp-bearer-token",
+            ttl_seconds=self.ttl_seconds,
+            keep=is_active_job,
+            hook_handler=fake_hook,
+        )
+        hook_server = Server(("127.0.0.1", 0), handler)
+        port = hook_server.server_address[1]
+        thread = threading.Thread(target=hook_server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def post_hook(path: str, data: bytes, headers: dict[str, str] | None = None):
+                r = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    data=data,
+                    headers=headers or {},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(r) as resp:
+                        return resp.status, json.loads(resp.read())
+                except urllib.error.HTTPError as e:
+                    return e.code, json.loads(e.read())
+
+            # Works without TG_MCP_TOKEN; rejects wrong hook secret
+            status, body = post_hook("/hooks/deploy", b'{"a":1}', {"Content-Type": "application/json"})
+            self.assertEqual(status, 401)
+            self.assertEqual(body, {"error": "unauthorized"})
+
+            # Valid hook secret succeeds without TG_MCP_TOKEN
+            status, body = post_hook(
+                "/hooks/deploy",
+                b'{"a":1}',
+                {"Content-Type": "application/json", "X-Hook-Secret": "hook-only-secret"},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(body, {"ok": True, "hook": "deploy"})
+            self.assertEqual(seen[-1], ("deploy", "hook-only-secret", b'{"a":1}'))
+
+            # Passing TG_MCP_TOKEN without hook secret still fails hook auth
+            status, _ = post_hook(
+                "/hooks/deploy",
+                b'{"a":1}',
+                {"Authorization": "Bearer mcp-bearer-token"},
+            )
+            self.assertEqual(status, 401)
+
+            # Bad hook names rejected with 400
+            for bad in ("/hooks/", "/hooks/%2e%2e", "/hooks/a%2Fb"):
+                status, _ = post_hook(bad, b"{}")
+                self.assertEqual(status, 400)
+
+            # Body exceeding MAX_RPC_BYTES rejected with 413
+            r = urllib.request.Request(
+                f"http://127.0.0.1:{port}/hooks/deploy",
+                data=b"x",
+                headers={"Content-Length": str(MAX_RPC_BYTES + 1)},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+                urllib.request.urlopen(r)
+            self.assertEqual(ctx_err.exception.code, 413)
+            ctx_err.exception.close()
+
+            # HMAC signature helper sanity check on HTTP route
+            sig_payload = b'{"event":"ok"}'
+            sig = sign_payload(sig_payload, "hook-only-secret")
+            self.assertTrue(sig.startswith("sha256="))
+        finally:
+            hook_server.shutdown()
+            hook_server.server_close()
 
 
 if __name__ == "__main__":

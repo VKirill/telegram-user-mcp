@@ -1,5 +1,6 @@
-# Incoming-message triggers for one account: systemctl enable --now telegram-user-triggers@main
-# Rules: /opt/telegram-user-mcp/triggers/<account>.json (see examples/triggers.example.json)
+# Incoming-message triggers and scheduled webhooks for one account:
+#   systemctl enable --now telegram-user-triggers@main
+# Rules & schedules: /opt/telegram-user-mcp/triggers/<account>.json (see examples/triggers.example.json)
 [Unit]
 Description=Telegram user triggers (%i)
 After=network-online.target
@@ -9,6 +10,13 @@ Wants=network-online.target
 User=telegram
 WorkingDirectory=/opt/telegram-user-mcp
 Environment=TG_ACCOUNT_DIR=%i
+# Uncomment and customize for outbound webhooks:
+# Environment=TG_WEBHOOK_ALLOW_HOSTS=hooks.example.com
+# Environment=TG_WEBHOOK_SECRET_FILE=/opt/telegram-user-mcp/accounts/%i/private/webhook-secret
+# Environment=TG_WEBHOOK_TIMEOUT=15
+# Environment=TG_WEBHOOK_RETRIES=3
+# Environment=TG_WEBHOOK_HISTORY_LIMIT=200
+# Environment=TG_LOG_LEVEL=INFO
 ExecStart=/opt/telegram-user-mcp/venv/bin/python /opt/telegram-user-mcp/tg_triggers.py
 Restart=always
 RestartSec=10

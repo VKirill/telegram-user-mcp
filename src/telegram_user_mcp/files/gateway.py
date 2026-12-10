@@ -45,7 +45,9 @@ def rich_media(m: Any) -> list[tuple[str, Any]]:
             continue
         attrs = {type(a).__name__: a for a in d.attributes}
         kind = (
-            "video"
+            "video_note"
+            if getattr(attrs.get("DocumentAttributeVideo"), "round_message", False)
+            else "video"
             if "DocumentAttributeVideo" in attrs
             else "voice"
             if getattr(attrs.get("DocumentAttributeAudio"), "voice", False)

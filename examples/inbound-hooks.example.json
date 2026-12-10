@@ -1,0 +1,38 @@
+{
+  "hooks": [
+    {
+      "name": "ci-notify",
+      "enabled": true,
+      "action": "notify_saved",
+      "secret_env": "HOOK_CI_SECRET",
+      "template": "CI [$status] $repo ($branch): $summary",
+      "max_chars": 1000
+    },
+    {
+      "name": "ops-dm",
+      "enabled": true,
+      "action": "post_private",
+      "target": "@oncall_user",
+      "secret_env": "HOOK_OPS_SECRET",
+      "template": "Alert [$severity]: $title",
+      "max_chars": 2000
+    },
+    {
+      "name": "release-report",
+      "enabled": true,
+      "action": "rich_send",
+      "target": "me",
+      "secret_env": "HOOK_RELEASE_SECRET",
+      "template": "# Release $version\n\n$notes",
+      "max_chars": 4000
+    },
+    {
+      "name": "nightly-backup",
+      "enabled": false,
+      "action": "trigger_export",
+      "target": "@important_channel",
+      "media": "none",
+      "secret_env": "HOOK_BACKUP_SECRET"
+    }
+  ]
+}

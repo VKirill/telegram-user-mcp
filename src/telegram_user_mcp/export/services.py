@@ -9,14 +9,16 @@ import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Mapping
 
 from telegram_user_mcp.export.gateway import chat_record, export_record, media_kind
 from telegram_user_mcp.export.models import EXPORT_FORMAT
 from telegram_user_mcp.files import media_ext, rich_media, safe_name
+from telegram_user_mcp.infrastructure.config import WebhookConfig
 from telegram_user_mcp.infrastructure.errors import UserError
 from telegram_user_mcp.infrastructure.logging import get_logger
 from telegram_user_mcp.infrastructure.telegram.rpc_errors import flood_wait_seconds
+from telegram_user_mcp.infrastructure.webhooks import deliver_webhook
 
 log = get_logger(__name__)
 
@@ -101,6 +103,122 @@ def _format_error(exc: Exception) -> str:
     if isinstance(exc, UserError):
         return str(exc)
     return type(exc).__name__
+
+
+def _serialize_timestamp(value: Any) -> Any:
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return value
+
+
+def build_export_webhook_payload(
+    state: Mapping[str, Any],
+    job_dir: Path,
+    outbox_dir: Path,
+    *,
+    public_files_url: str | None = None,
+) -> dict[str, Any]:
+    """Build a metadata-only webhook payload for a finished export job."""
+    payload: dict[str, Any] = {
+        "job": state.get("job"),
+        "status": state.get("status"),
+        "chat": state.get("chat"),
+        "messages": state.get("messages", 0),
+        "files": state.get("files", 0),
+        "bytes": state.get("bytes", 0),
+        "started_at": _serialize_timestamp(state.get("started_at")),
+        "finished_at": _serialize_timestamp(state.get("finished_at")),
+        "error": state.get("error"),
+    }
+    if public_files_url:
+        base_url = public_files_url.rstrip("/")
+        resolved_job = Path(job_dir).resolve()
+        resolved_outbox = Path(outbox_dir).resolve()
+        if resolved_job.is_relative_to(resolved_outbox):
+            rel = resolved_job.relative_to(resolved_outbox).as_posix()
+        else:
+            rel = f"exports/{Path(job_dir).name}"
+        for key in ("result", "archive"):
+            if state.get(key):
+                payload[f"{key}_url"] = f"{base_url}/{rel}/{state[key]}"
+    else:
+        for key in ("result", "archive"):
+            if state.get(key):
+                payload[f"{key}_path"] = str(Path(job_dir) / state[key])
+    return payload
+
+
+def deliver_export_webhook(
+    job: ExportJob,
+    webhook_url: str,
+    *,
+    webhook_cfg: WebhookConfig,
+    outbox_dir: Path,
+    history_path: Path | None = None,
+    public_files_url: str | None = None,
+    deliver_fn: Callable[..., dict[str, Any]] = deliver_webhook,
+) -> dict[str, Any]:
+    """Deliver a finished export callback without failing the export result on errors."""
+    status = str(job.state.get("status") or "failed")
+    event = {
+        "done": "export.done",
+        "failed": "export.failed",
+        "cancelled": "export.cancelled",
+    }.get(status, f"export.{status}")
+    job_id = job.state.get("job")
+    payload = build_export_webhook_payload(
+        job.state,
+        job.dir,
+        outbox_dir,
+        public_files_url=public_files_url,
+    )
+    effective_history = history_path if history_path is not None else webhook_cfg.history_file
+    try:
+        delivery = deliver_fn(
+            webhook_url,
+            event,
+            payload,
+            allow_hosts=webhook_cfg.allow_hosts,
+            secret=webhook_cfg.secret or None,
+            timeout=webhook_cfg.timeout,
+            retries=webhook_cfg.retries,
+            history_path=effective_history,
+            history_limit=webhook_cfg.history_limit,
+        )
+        if delivery.get("ok"):
+            log.info(
+                "export webhook delivered event=%s job=%s ok=%s status=%s",
+                event,
+                job_id,
+                True,
+                delivery.get("status_code"),
+            )
+        else:
+            log.warning(
+                "export webhook failed event=%s job=%s ok=%s status=%s error=%s",
+                event,
+                job_id,
+                False,
+                delivery.get("status_code"),
+                delivery.get("error"),
+            )
+    except Exception as exc:
+        err_code = exc.code if isinstance(exc, UserError) and exc.code else type(exc).__name__
+        log.warning(
+            "export webhook failed event=%s job=%s error=%s",
+            event,
+            job_id,
+            err_code,
+        )
+        delivery = {
+            "event": event,
+            "ok": False,
+            "status_code": None,
+            "error": err_code,
+        }
+
+    job.save(force=True, webhook_delivery=delivery)
+    return delivery
 
 
 class ExportService:

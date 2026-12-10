@@ -133,38 +133,61 @@ class TestLaunchers(unittest.TestCase):
         self.assertEqual(payload["error"], "InstallError")
 
     def test_stdio_mcp_initialize_and_tools_list(self) -> None:
-        requests = (
-            json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": "2024-11-05",
-                        "capabilities": {},
-                        "clientInfo": {"name": "test", "version": "1.0"},
-                    },
-                }
+        with tempfile.TemporaryDirectory() as tmp:
+            rules_file = Path(tmp) / "rules.json"
+            rules_file.write_text('{"rules": [], "schedules": []}', encoding="utf-8")
+            requests = (
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": {},
+                            "clientInfo": {"name": "test", "version": "1.0"},
+                        },
+                    }
+                )
+                + "\n"
+                + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+                + "\n"
+                + json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {"name": "telegram_webhook_list", "arguments": {}},
+                    }
+                )
+                + "\n"
             )
-            + "\n"
-            + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-            + "\n"
-        )
-        proc = subprocess.run(
-            [sys.executable, str(ROOT / "tg_mcp.py")],
-            input=requests,
-            cwd=ROOT,
-            env=_clean_env(),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "tg_mcp.py")],
+                input=requests,
+                cwd=ROOT,
+                env=_clean_env(
+                    {
+                        "TG_LOG_LEVEL": "DEBUG",
+                        "TG_OUTBOX": str(Path(tmp) / "outbox"),
+                        "TG_TRIGGERS_FILE": str(rules_file),
+                    }
+                ),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-        self.assertEqual(len(responses), 2)
+        raw_lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        responses = [json.loads(line) for line in raw_lines]
+        self.assertEqual(len(responses), 3)
         self.assertEqual(responses[0]["result"]["serverInfo"]["name"], "telegram-main")
         tools = responses[1]["result"]["tools"]
-        self.assertEqual(len(tools), 18)
+        self.assertEqual(len(tools), 38)
+        self.assertIn("rules", responses[2]["result"]["content"][0]["text"])
+        self.assertIn("DEBUG", proc.stderr)
+        self.assertIn("telegram_webhook_list", proc.stderr)
+        self.assertNotIn("DEBUG", proc.stdout)
 
     def test_http_mcp_without_token_refuses_start(self) -> None:
         proc = subprocess.run(
@@ -204,6 +227,52 @@ class TestLaunchers(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         payload = json.loads(proc.stdout)
         self.assertEqual(payload, {"matched": ["r1"]})
+
+    def test_triggers_validate_valid_and_invalid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rules_file = Path(tmp) / "rules.json"
+            rules_file.write_text(
+                json.dumps(
+                    {
+                        "rules": [
+                            {
+                                "name": "r1",
+                                "from_ids": [5],
+                                "pattern": "hello",
+                                "argv": ["true"],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ok_proc = subprocess.run(
+                [sys.executable, str(ROOT / "tg_triggers.py"), "--validate"],
+                cwd=ROOT,
+                env=_clean_env({"TG_TRIGGERS_FILE": str(rules_file)}),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
+            self.assertEqual(
+                json.loads(ok_proc.stdout),
+                {"valid": True, "rules": 1, "schedules": 0},
+            )
+
+            rules_file.write_text("{not valid json", encoding="utf-8")
+            bad_proc = subprocess.run(
+                [sys.executable, str(ROOT / "tg_triggers.py"), "--validate"],
+                cwd=ROOT,
+                env=_clean_env({"TG_TRIGGERS_FILE": str(rules_file)}),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(bad_proc.returncode, 1)
+            err_payload = json.loads(bad_proc.stderr)
+            self.assertFalse(err_payload["valid"])
+            self.assertIn("error", err_payload)
 
 
 if __name__ == "__main__":

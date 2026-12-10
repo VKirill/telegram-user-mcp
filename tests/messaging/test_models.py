@@ -227,5 +227,136 @@ class PickButtonTest(unittest.TestCase):
             models.pick_button(SimpleNamespace(reply_markup=None), text="Confirm")
 
 
+class ChatActionsAndPollsValidationTest(unittest.TestCase):
+    def test_validate_and_parse_message_ids(self):
+        self.assertEqual(models.parse_message_ids("10, 5, 10, 7"), [10, 5, 7])
+        self.assertEqual(models.validate_message_ids([3, "1", 3, 2]), [3, 1, 2])
+        for bad in ("", " ", "1,,2", "0", "-1", "abc", [], [0], [-5], [True], list(range(1, 102))):
+            with self.subTest(bad=bad), self.assertRaises(UserError):
+                models.validate_message_ids(bad)
+
+    def test_validate_reaction(self):
+        self.assertEqual(models.validate_reaction(" 👍 "), "👍")
+        self.assertIsNone(models.validate_reaction(None, remove=True))
+        for kw in (
+            {"emoji": None, "remove": False},
+            {"emoji": "   ", "remove": False},
+            {"emoji": "👍", "remove": True},
+        ):
+            with self.subTest(kw=kw), self.assertRaises(UserError):
+                models.validate_reaction(**kw)
+
+    def test_validate_poll(self):
+        q, opts = models.validate_poll(" Best lang? ", [" Python ", "Rust"])
+        self.assertEqual((q, opts), ("Best lang?", ["Python", "Rust"]))
+        q2, opts2 = models.validate_poll(
+            "2+2?", ["3", "4"], quiz=True, correct_option=1
+        )
+        self.assertEqual((q2, opts2), ("2+2?", ["3", "4"]))
+
+        bad_cases = [
+            dict(question=" ", options=["a", "b"]),
+            dict(question="Q", options=["only one"]),
+            dict(question="Q", options=[str(i) for i in range(11)]),
+            dict(question="Q", options=["a", " "]),
+            dict(question="Q", options=["a", "b"], correct_option=0),
+            dict(question="Q", options=["a", "b"], quiz=True),
+            dict(question="Q", options=["a", "b"], quiz=True, correct_option=2),
+            dict(question="Q", options=["a", "b"], quiz=True, correct_option=-1),
+            dict(question="Q", options=["a", "b"], quiz=True, correct_option=0, multiple_choice=True),
+        ]
+        for kw in bad_cases:
+            with self.subTest(kw=kw), self.assertRaises(UserError):
+                models.validate_poll(**kw)
+
+    def test_resolve_poll_vote_options(self):
+        answers = [
+            SimpleNamespace(text=SimpleNamespace(text="Alpha"), option=b"0"),
+            SimpleNamespace(text="Beta", option=b"1"),
+            {"text": "Gamma", "option": b"2"},
+        ]
+        self.assertEqual(
+            models.resolve_poll_vote_options(answers, option_indices=[1]), [b"1"]
+        )
+        self.assertEqual(
+            models.resolve_poll_vote_options(answers, option_texts=["Gamma"]), [b"2"]
+        )
+        self.assertEqual(
+            models.resolve_poll_vote_options(
+                answers, option_indices=[0, 2, 0], multiple_choice=True
+            ),
+            [b"0", b"2"],
+        )
+        for kw in (
+            dict(option_indices=None, option_texts=None),
+            dict(option_indices=[3]),
+            dict(option_indices=[-1]),
+            dict(option_indices=[True]),
+            dict(option_texts=["Missing"]),
+            dict(option_indices=[0, 1], multiple_choice=False),
+        ):
+            with self.subTest(kw=kw), self.assertRaises(UserError):
+                models.resolve_poll_vote_options(answers, **kw)
+
+    def test_validate_draft(self):
+        self.assertEqual(models.validate_draft("hello"), "hello")
+        self.assertEqual(models.validate_draft(None, clear=True), "")
+        self.assertEqual(models.validate_draft("", clear=True), "")
+        for kw in (
+            dict(text=None, clear=False),
+            dict(text="   ", clear=False),
+            dict(text="draft", clear=True),
+        ):
+            with self.subTest(kw=kw), self.assertRaises(UserError):
+                models.validate_draft(**kw)
+
+    def test_validate_webapp_request(self):
+        self.assertEqual(
+            models.validate_webapp_request(
+                "app", "@bot", peer="@chat", short_name="mini", platform="macos"
+            ),
+            {
+                "mode": "app",
+                "bot": "@bot",
+                "peer": "@chat",
+                "url": None,
+                "short_name": "mini",
+                "platform": "macos",
+            },
+        )
+        self.assertEqual(
+            models.validate_webapp_request(
+                "button", "@bot", peer="@chat", url="https://example.com/app"
+            )["url"],
+            "https://example.com/app",
+        )
+        self.assertEqual(
+            models.validate_webapp_request("simple", "@bot")["peer"],
+            None,
+        )
+        self.assertEqual(
+            models.validate_webapp_request("main", "@bot")["peer"],
+            "@bot",
+        )
+        bad_cases = [
+            dict(mode="invalid", bot="@bot"),
+            dict(mode="simple", bot="@bot", platform="unknown"),
+            dict(mode="simple", bot=" "),
+            dict(mode="simple", bot="@bot", url="ftp://bad.test"),
+            dict(mode="simple", bot="@bot", peer="@chat"),
+            dict(mode="app", bot="@bot", peer="@chat"),
+            dict(mode="app", bot="@bot", short_name="mini"),
+            dict(mode="app", bot="@bot", peer="@chat", short_name="mini", url="https://x.test"),
+            dict(mode="button", bot="@bot", peer="@chat"),
+            dict(mode="button", bot="@bot", url="https://x.test"),
+            dict(mode="button", bot="@bot", peer="@chat", url="https://x.test", short_name="s"),
+            dict(mode="main", bot="@bot", url="https://x.test"),
+            dict(mode="main", bot="@bot", short_name="s"),
+        ]
+        for kw in bad_cases:
+            with self.subTest(kw=kw), self.assertRaises(UserError):
+                models.validate_webapp_request(**kw)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from telethon import errors
 
-from telegram_user_mcp.client_main import main
+from telegram_user_mcp.client_main import build_parser, main
 from telegram_user_mcp.infrastructure.errors import UserError
 
 
@@ -139,6 +139,39 @@ class ClientMainTests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(probe.stat().st_mode), 0o600)
             finally:
                 os.umask(prev_umask)
+
+    def test_build_parser_registers_all_new_subcommands_and_flags(self) -> None:
+        parser = build_parser()
+        cases = [
+            (["folders"], "folders"),
+            (["topics", "@forum", "--query", "news", "--limit", "10"], "topics"),
+            (["forward", "@src", "@dst", "--message-ids", "1,2", "--drop-author"], "forward"),
+            (["delete", "@chat", "--message-ids", "3", "--no-revoke"], "delete"),
+            (["pin", "@chat", "--message-id", "4", "--unpin"], "pin"),
+            (["mark-read", "@chat", "--max-id", "5", "--clear-mentions"], "mark-read"),
+            (["drafts"], "drafts"),
+            (["draft-save", "@chat", "--text", "hi", "--reply-to", "6", "--no-webpage"], "draft-save"),
+            (["react", "@chat", "--message-id", "7", "--emoji", "👍", "--big"], "react"),
+            (["reactions", "@chat", "--message-id", "7", "--limit", "20"], "reactions"),
+            (["poll-create", "@chat", "--question", "Q?", "--option", "A", "--option", "B"], "poll-create"),
+            (["poll-vote", "@chat", "--message-id", "8", "--option-index", "0"], "poll-vote"),
+            (["poll-results", "@chat", "--message-id", "8"], "poll-results"),
+            (["open-webapp", "--mode", "simple", "--bot", "@bot", "--url", "https://example.com"], "open-webapp"),
+            (["send", "me", "--file", "round.mp4", "--video-note", "--reply-to", "9"], "send"),
+            (["export", "@chat", "--job-dir", "/tmp/job", "--webhook-url", "https://example.com/hook"], "export"),
+        ]
+        for argv, expected_cmd in cases:
+            with self.subTest(cmd=expected_cmd):
+                ns = parser.parse_args(argv)
+                self.assertEqual(ns.command, expected_cmd)
+                self.assertTrue(hasattr(ns, "command_spec"))
+
+        send_ns = parser.parse_args(["send", "me", "--file", "round.mp4", "--video-note", "--reply-to", "9"])
+        self.assertTrue(send_ns.video_note)
+        self.assertEqual(send_ns.reply_to, 9)
+
+        export_ns = parser.parse_args(["export", "@chat", "--job-dir", "/tmp/job", "--webhook-url", "https://example.com/hook"])
+        self.assertEqual(export_ns.webhook_url, "https://example.com/hook")
 
 
 if __name__ == "__main__":

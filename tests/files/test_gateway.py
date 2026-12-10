@@ -72,14 +72,27 @@ class FilesGatewayTests(unittest.IsolatedAsyncioTestCase):
             dc_id=1,
             attributes=[types.DocumentAttributeVideo(duration=10, w=640, h=480)],
         )
+        doc_video_note = types.Document(
+            id=4,
+            access_hash=5,
+            file_reference=b"",
+            date=0,
+            mime_type="video/mp4",
+            size=150,
+            dc_id=1,
+            attributes=[types.DocumentAttributeVideo(duration=5, w=384, h=384, round_message=True)],
+        )
         msg = SimpleNamespace(
-            rich_message=SimpleNamespace(photos=[photo], documents=[doc_voice, doc_video])
+            rich_message=SimpleNamespace(
+                photos=[photo], documents=[doc_voice, doc_video, doc_video_note]
+            )
         )
         items = rich_media(msg)
-        self.assertEqual([k for k, _ in items], ["photo", "voice", "video"])
+        self.assertEqual([k for k, _ in items], ["photo", "voice", "video", "video_note"])
         self.assertEqual(media_ext("photo", photo), ".jpg")
         self.assertIn(media_ext("voice", doc_voice), {".oga", ".ogg"})
         self.assertEqual(media_ext("video", doc_video), ".mp4")
+        self.assertEqual(media_ext("video_note", doc_video_note), ".mp4")
         self.assertEqual(rich_media(SimpleNamespace()), [])
 
     async def test_files_gateway_download_media(self) -> None:

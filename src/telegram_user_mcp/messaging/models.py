@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 import re
 from typing import Any
@@ -21,6 +22,20 @@ REPEAT_PERIODS: dict[str, int] = {
 }
 WHEN_ONLINE = 0x7FFFFFFE  # special schedule date: deliver when the recipient comes online
 RICH_TEXT_LIMIT = 8192  # characters Telegram apps show before "Show more" (measured)
+MAX_MESSAGE_IDS = 100
+MIN_POLL_OPTIONS = 2
+MAX_POLL_OPTIONS = 10
+WEBAPP_MODES: tuple[str, ...] = ("button", "main", "app", "simple")
+WEBAPP_PLATFORMS: tuple[str, ...] = (
+    "web",
+    "weba",
+    "webk",
+    "android",
+    "ios",
+    "tdesktop",
+    "macos",
+    "unigram",
+)
 
 
 def schedule_arg(value: str) -> int | datetime:
@@ -192,3 +207,233 @@ def pick_button(m: Any, text: str | None = None, position: tuple[int, int] | lis
         names = ", ".join(f"[{i},{j}] {b.text}" for i, j, b in flat)
         raise UserError(f"{len(found)} buttons match; pass the exact text or position. Buttons: {names}")
     return found[0]
+
+
+def validate_message_ids(raw: str | Sequence[int | str]) -> list[int]:
+    """Validate and deduplicate 1..MAX_MESSAGE_IDS positive integer message IDs."""
+    if isinstance(raw, str):
+        parts = [p.strip() for p in raw.split(",")]
+        if not raw.strip() or any(not p for p in parts):
+            raise UserError("Expected one or more comma-separated positive message IDs")
+        items: Sequence[int | str] = parts
+    elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        items = raw
+    else:
+        raise UserError("Expected a non-empty list of positive message IDs")
+
+    ids: list[int] = []
+    for item in items:
+        if isinstance(item, bool):
+            raise UserError("Message IDs must be positive integers")
+        if isinstance(item, int):
+            val = item
+        elif isinstance(item, str) and item.strip().isdigit():
+            val = int(item.strip())
+        else:
+            raise UserError(f"Invalid message ID: {item!r}")
+        if val < 1:
+            raise UserError("Message IDs must be positive integers")
+        if val not in ids:
+            ids.append(val)
+
+    if not ids:
+        raise UserError("At least one message ID is required")
+    if len(ids) > MAX_MESSAGE_IDS:
+        raise UserError(f"At most {MAX_MESSAGE_IDS} message IDs may be processed at once")
+    return ids
+
+
+def parse_message_ids(raw: str | Sequence[int | str]) -> list[int]:
+    """Parse and validate a comma-separated string or sequence of positive message IDs."""
+    return validate_message_ids(raw)
+
+
+def validate_reaction(emoji: str | None = None, *, remove: bool = False) -> str | None:
+    """Validate reaction emoji vs removal mode."""
+    clean = emoji.strip() if isinstance(emoji, str) else ""
+    if remove:
+        if clean:
+            raise UserError("Pass either emoji or remove=True, not both")
+        return None
+    if not clean:
+        raise UserError("Reaction emoji is required unless remove=True")
+    return clean
+
+
+def validate_poll(
+    question: str,
+    options: Sequence[str],
+    *,
+    multiple_choice: bool = False,
+    quiz: bool = False,
+    correct_option: int | None = None,
+) -> tuple[str, list[str]]:
+    """Validate poll creation parameters and return (clean_question, clean_options)."""
+    if not isinstance(question, str) or not question.strip():
+        raise UserError("Poll question must be non-empty")
+    if not isinstance(options, Sequence) or isinstance(options, (str, bytes, bytearray)):
+        raise UserError("Poll options must be a list of strings")
+    if not (MIN_POLL_OPTIONS <= len(options) <= MAX_POLL_OPTIONS):
+        raise UserError(
+            f"Polls require between {MIN_POLL_OPTIONS} and {MAX_POLL_OPTIONS} options"
+        )
+    clean_options: list[str] = []
+    for opt in options:
+        if not isinstance(opt, str) or not opt.strip():
+            raise UserError("Each poll option must be a non-empty string")
+        clean_options.append(opt.strip())
+
+    if correct_option is not None:
+        if isinstance(correct_option, bool) or not isinstance(correct_option, int):
+            raise UserError("correct_option must be a 0-based integer option index")
+        if not quiz:
+            raise UserError("correct_option requires quiz=True")
+        if not (0 <= correct_option < len(clean_options)):
+            raise UserError(
+                f"correct_option {correct_option} out of range (0..{len(clean_options) - 1})"
+            )
+    if quiz:
+        if correct_option is None:
+            raise UserError("Quiz polls require correct_option")
+        if multiple_choice:
+            raise UserError("Quiz polls cannot enable multiple_choice")
+
+    return question.strip(), clean_options
+
+
+def _poll_answer_text(answer: Any) -> str:
+    raw = answer.get("text") if isinstance(answer, dict) else getattr(answer, "text", None)
+    if isinstance(raw, str):
+        return raw
+    inner = getattr(raw, "text", None)
+    return str(inner) if inner is not None else ""
+
+
+def _poll_answer_option(answer: Any) -> bytes:
+    opt = answer.get("option") if isinstance(answer, dict) else getattr(answer, "option", None)
+    if isinstance(opt, (bytes, bytearray)):
+        return bytes(opt)
+    raise UserError("Poll answer is missing option bytes")
+
+
+def resolve_poll_vote_options(
+    answers: Sequence[Any],
+    option_indices: Sequence[int] | None = None,
+    option_texts: Sequence[str] | None = None,
+    *,
+    multiple_choice: bool = False,
+) -> list[bytes]:
+    """Resolve 0-based indices or exact option texts into deduplicated poll option bytes."""
+    if not answers:
+        raise UserError("Poll has no answer options")
+    indices = list(option_indices or [])
+    texts = list(option_texts or [])
+    if not indices and not texts:
+        raise UserError("Specify option_indices or option_texts to vote")
+
+    selected: list[bytes] = []
+    for idx in indices:
+        if isinstance(idx, bool) or not isinstance(idx, int):
+            raise UserError(f"Poll option index must be an integer: {idx!r}")
+        if not (0 <= idx < len(answers)):
+            raise UserError(
+                f"Poll option index {idx} out of range (0..{len(answers) - 1})"
+            )
+        opt = _poll_answer_option(answers[idx])
+        if opt not in selected:
+            selected.append(opt)
+
+    by_text = [(_poll_answer_text(a), _poll_answer_option(a)) for a in answers]
+    for target in texts:
+        if not isinstance(target, str):
+            raise UserError(f"Poll option text must be a string: {target!r}")
+        matches = [opt for label, opt in by_text if label == target]
+        if not matches:
+            available = ", ".join(repr(label) for label, _ in by_text)
+            raise UserError(f"Unknown poll option text {target!r}; available: {available}")
+        for opt in matches:
+            if opt not in selected:
+                selected.append(opt)
+
+    if len(selected) > 1 and not multiple_choice:
+        raise UserError("This poll allows only a single choice")
+    return selected
+
+
+def validate_draft(text: str | None = None, *, clear: bool = False) -> str:
+    """Validate draft text for saving or clearing a cloud draft."""
+    if clear:
+        if isinstance(text, str) and text.strip():
+            raise UserError("Do not pass draft text when clear=True")
+        if text is not None and not isinstance(text, str):
+            raise UserError("Invalid draft text")
+        return ""
+    if not isinstance(text, str) or not text.strip():
+        raise UserError("Draft text must be non-empty (or pass clear=True to clear)")
+    return text
+
+
+def _optional_clean_str(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise UserError("Expected a string value")
+    stripped = value.strip()
+    return stripped or None
+
+
+def validate_webapp_request(
+    mode: str,
+    bot: str | None,
+    peer: str | None = None,
+    url: str | None = None,
+    short_name: str | None = None,
+    platform: str = "web",
+) -> dict[str, Any]:
+    """Validate Mini App launch parameters across button, main, app, and simple modes."""
+    if mode not in WEBAPP_MODES:
+        raise UserError(f"Unsupported Mini App mode {mode!r}; expected one of {WEBAPP_MODES}")
+    if platform not in WEBAPP_PLATFORMS:
+        raise UserError(
+            f"Unsupported Mini App platform {platform!r}; expected one of {WEBAPP_PLATFORMS}"
+        )
+    clean_bot = _optional_clean_str(bot)
+    if not clean_bot:
+        raise UserError("Bot target is required to open a Mini App")
+
+    clean_peer = _optional_clean_str(peer)
+    clean_url = _optional_clean_str(url)
+    clean_short = _optional_clean_str(short_name)
+
+    if clean_url is not None:
+        parsed = urlparse(clean_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise UserError("Mini App url must be an http(s) URL")
+
+    if mode == "app":
+        if not clean_short or not clean_peer:
+            raise UserError("Mini App mode 'app' requires both peer and short_name")
+        if clean_url is not None:
+            raise UserError("Mini App mode 'app' does not accept url")
+    elif mode == "button":
+        if not clean_peer or not clean_url:
+            raise UserError("Mini App mode 'button' requires both peer and url")
+        if clean_short is not None:
+            raise UserError("Mini App mode 'button' does not accept short_name")
+    elif mode == "simple":
+        if clean_peer is not None or clean_short is not None:
+            raise UserError("Mini App mode 'simple' does not accept peer or short_name")
+    elif mode == "main":
+        if clean_url is not None or clean_short is not None:
+            raise UserError("Mini App mode 'main' does not accept url or short_name")
+        if clean_peer is None:
+            clean_peer = clean_bot
+
+    return {
+        "mode": mode,
+        "bot": clean_bot,
+        "peer": clean_peer,
+        "url": clean_url,
+        "short_name": clean_short,
+        "platform": platform,
+    }

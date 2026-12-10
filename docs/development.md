@@ -14,13 +14,13 @@ client/tg.py               # Thin Telethon CLI launcher -> client_main.main
 src/telegram_user_mcp/
 ├── server_app.py          # MCP server wiring, tool registry, stdio/HTTP entry points
 ├── client_main.py         # Telethon CLI entry point and subcommand dispatch
-├── account/               # Account status, login, dialogs, search, info, history
-├── messaging/             # Rich messages, edit, click, scheduled, transcribe, post
-├── files/                 # Outbox-restricted file sends and media downloads
-├── export/                # Background full-chat export job
-├── triggers/              # Incoming-message trigger listener and rule matching
+├── account/               # Account status, login, dialogs, info, folders, topics, plus search/history MCP tool specs
+├── messaging/             # Client search/history reads, rich messages, edit, click, actions, drafts, reactions, polls, Mini Apps
+├── files/                 # Outbox-restricted file sends (albums, voice, video notes) and media downloads
+├── export/                # Background full-chat export job and completion webhooks
+├── triggers/              # Realtime events, scheduled digests, MCP webhook CRUD tools (tools.py), inbound hooks
 │   └── (each feature has models.py, gateway.py, services.py, commands.py, and tools.py where exposed over MCP)
-└── infrastructure/        # Shared config, CLI/output/logging helpers, errors, outbox, client_process, mcp/, telegram/
+└── infrastructure/        # Shared config, CLI/output/logging helpers, errors, outbox, webhooks.py, client_process, mcp/, telegram/
 tests/                     # Unified unittest suite (including tests/test_architecture.py)
 skills/                    # Agent skills shipped to users
 examples/                  # systemd and launchd units, MCP client config, trigger rules
@@ -53,8 +53,8 @@ The `Makefile` wraps the common steps (GNU Make, including the 3.81 that ships w
 | Command | Description |
 |---------|-------------|
 | `make install` | Create the venv and install pinned dependencies |
-| `make test` | Run server and client tests |
-| `make ci` | Syntax check plus both test suites |
+| `make test` | Run the unified unittest suite (`tests/`) |
+| `make ci` | Syntax check (`compileall`) plus the unified test suite |
 | `make login` | Interactive Telegram login (your own terminal) |
 | `make status` | Is the account logged in |
 | `make token` | Create `private/mcp-token` if missing (never printed) |

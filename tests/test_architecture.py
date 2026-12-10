@@ -18,7 +18,7 @@ ALLOWED_MODULE_EDGES: dict[str, set[str]] = {
     "messaging": {"infrastructure"},
     "files": {"messaging", "infrastructure"},
     "export": {"messaging", "files", "account", "infrastructure"},
-    "triggers": {"account", "infrastructure"},
+    "triggers": {"account", "messaging", "export", "infrastructure"},
 }
 
 
@@ -88,7 +88,9 @@ class TestArchitecture(unittest.TestCase):
         infra_dir = SRC_DIR / "infrastructure"
         violations: list[str] = []
 
-        for py_file in sorted(infra_dir.rglob("*.py")):
+        infra_files = sorted(infra_dir.rglob("*.py"))
+        self.assertIn(infra_dir / "webhooks.py", infra_files)
+        for py_file in infra_files:
             rel = py_file.relative_to(SRC_DIR)
             for target, names in _extract_imports(py_file):
                 parts = target.split(".")
@@ -205,6 +207,7 @@ class TestArchitecture(unittest.TestCase):
             tools_file = SRC_DIR / mod / "tools.py"
             if tools_file.exists():
                 server_files.append(tools_file)
+        self.assertIn(SRC_DIR / "triggers" / "tools.py", server_files)
 
         violations: list[str] = []
         for py_file in server_files:
@@ -307,8 +310,11 @@ class TestArchitecture(unittest.TestCase):
 
         code = (
             "import sys; "
-            "import telegram_user_mcp.server_app; "
+            "import telegram_user_mcp.server_app as sa; "
             "import telegram_user_mcp.infrastructure.mcp.http; "
+            "import telegram_user_mcp.infrastructure.webhooks; "
+            "app = sa.build_app(local=False); "
+            "assert len(app.tool_list()) == 38; "
             "assert 'telethon' not in sys.modules, 'telethon was imported in server process'"
         )
         proc = subprocess.run(

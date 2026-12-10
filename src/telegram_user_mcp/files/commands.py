@@ -53,6 +53,16 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         action="store_true",
         help="Send one audio file as a voice message (OGG/Opus works best)",
     )
+    p.add_argument(
+        "--video-note",
+        action="store_true",
+        help="Send one video file as a round video note (square MP4 works best)",
+    )
+    p.add_argument(
+        "--reply-to",
+        type=positive,
+        help="Message ID to reply to",
+    )
     p.add_argument("--silent", action="store_true")
     p.add_argument(
         "--delete-after",

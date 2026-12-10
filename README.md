@@ -2,15 +2,14 @@
 
 <p align="center"><img src="assets/preview.jpg" alt="One agent with many hands: search, history, send, schedule, protect, transcribe, export and Rich Messages" width="100%"></p>
 
-An MCP server that lets AI agents work with **your own Telegram account** (not a bot): read and search chats, download attachments, and send text and files to private chats. Built on [Telethon](https://docs.telethon.dev/) (MTProto user API).
+An MCP server that lets AI agents work with **your own Telegram account** (not a bot): read and search chats, manage folders, topics, drafts, reactions, polls and Mini Apps, download attachments, and automate workflows via multi-level webhooks. Built on [Telethon](https://docs.telethon.dev/) (MTProto user API).
 
-- 18 tools: status, dialogs, global search, chat history (period and text filters), chat info, download, send text, send files (albums, captions, thumbnails, voice messages), **Rich Messages** (headings, tables, collapsible details, formulas, galleries), **scheduled and repeating messages**, **protection from forwarding**, **Telegram's own voice transcription**, and **full chat export** to JSON with all attachments, like Telegram Desktop's "Export chat history".
+- **38 tools**: status, dialogs, chat folders, forum topics, global search, chat history (period/text filters + inline buttons), chat info, download, send text (`reply_to`), send files (albums, captions, thumbnails, voice messages, round **video notes**), **Rich Messages** (headings, tables, collapsible details, formulas, galleries), **scheduled and repeating messages**, **forward/delete/pin/mark-read**, **cloud drafts**, **reactions**, **polls/quizzes**, **Telegram Mini Apps** (`telegram_open_webapp`), **Telegram's own voice transcription**, **full chat export** to JSON with attachments, and **webhook CRUD/testing/history**.
 - **Set up by your agent**: paste [one prompt](docs/agent-setup.md) into your coding agent and it installs, connects and checks everything; you only log in.
-- Sending is **dry-run by default**: without `execute: true` a tool only shows the resolved recipient and files.
-- Plain text and files go only to **private chats** (a user, or `me` for Saved Messages). Rich Messages go to any chat the account can write to, including groups and channels it manages.
+- **Dry-run by default**: mutating and credential-minting tools require `execute: true`; without it they only preview targets, parameters, or resolved buttons/options.
+- Plain text and files go only to **private chats** (a user, or `me` for Saved Messages). Rich Messages, chat actions, drafts, reactions and polls work in any chat the account can write to.
 - **Built-in agent guide**: the server sends usage instructions when a client connects, and [`skills/`](skills/) has ready-made agent skills that refer only to the tools, not to any local path.
-- HTTP transport with a **required bearer token**, plus a small file-exchange endpoint so agents on other machines can upload files to send and fetch downloaded ones.
-- Optional **incoming-message triggers**: run a command when a matching private message arrives.
+- HTTP transport with a **required bearer token**, a file-exchange endpoint (`/files`), and **multi-level webhooks** across 4 levels: realtime Telegram events, scheduled digests/exports, job completion callbacks (`webhook_url`), MCP rule management, and inbound HTTP hooks (`POST /hooks/<name>`).
 - Small dependency list: Telethon plus `python-dotenv`, `cryptg` (fast encryption) and `hachoir` (media metadata).
 
 > [!WARNING]
@@ -45,11 +44,13 @@ Then it reads the chat with `telegram_history`, downloads the file with `telegra
 ## How it works
 
 ```
-MCP client ──HTTP + Bearer──▶ tg_mcp_http.py / tg_mcp.py ──▶ src/telegram_user_mcp/server_app ──runs──▶ client/tg.py ──▶ src/telegram_user_mcp/client_main (Telethon, one call = one process)
-                                                                    │                                        │
-                                                                    └── /files ◀──▶ outbox/ ◀────────────────┘ (uploads to send, downloads to fetch)
-
-tg_triggers.py ── live updates ──▶ rules in triggers/<account>.json ──▶ your command
+MCP client ──HTTP + Bearer──▶ tg_mcp_http.py / tg_mcp.py ──▶ server_app ──runs──▶ client/tg.py (Telethon, one call = one process)
+                                                                  │                     │
+                                    POST /hooks/<name> ───────────┼── /files ◀──────▶ outbox/ (uploads, downloads, exports)
+                                    (per-hook secret)             ▼
+                                                        triggers/<account>.json (hot-reloaded)
+                                                                  ▲
+tg_triggers.py ── live updates & schedules ───────────────────────┴──▶ argv commands & allowlisted HTTPS webhooks (HMAC-SHA256)
 ```
 
 Each tool call runs `client/tg.py` in a separate process that takes an exclusive lock on the session, so calls are serialized and the session file is never written concurrently. The trigger listener uses an in-memory copy of the same auth key and never writes the session file.
@@ -62,8 +63,9 @@ Each tool call runs `client/tg.py` in a separate process that takes an exclusive
 | [Getting Started](docs/getting-started.md) | Manual install, login, run, connect, uninstall |
 | [Tools](docs/tools.md) | Every tool, targets, files, scheduling, transcription, skills |
 | [Rich Messages](docs/rich-messages.md) | Native Rich Messages: syntax, limits, reading |
-| [Exporting a Chat](docs/export.md) | Background full-chat export and `result.json` format |
-| [Triggers](docs/triggers.md) | Run commands on matching incoming messages |
+| [Exporting a Chat](docs/export.md) | Background full-chat export, `result.json` format, and callbacks |
+| [Triggers](docs/triggers.md) | Incoming-event trigger rules and CLI simulation |
+| [Webhooks](docs/webhooks.md) | Multi-level webhooks, scheduled digests, inbound HTTP hooks |
 | [Configuration](docs/configuration.md) | Environment variables |
 | [Development](docs/development.md) | Code layout and running the tests |
 

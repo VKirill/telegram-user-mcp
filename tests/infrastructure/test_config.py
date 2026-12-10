@@ -5,9 +5,13 @@ from pathlib import Path
 
 from telegram_user_mcp.infrastructure.config import (
     REPO_ROOT,
+    ServerConfig,
+    TriggerPaths,
+    WebhookConfig,
     client_paths,
     server_config,
     trigger_paths,
+    webhook_config,
 )
 
 
@@ -161,6 +165,156 @@ class TestTriggerPaths(unittest.TestCase):
             self.assertEqual(overridden.device_model, "trig-dev")
             self.assertEqual(overridden.rules_file, Path("/custom/rules.json"))
             self.assertEqual(overridden.action_timeout, 12)
+            self.assertEqual(
+                overridden.inbound_hooks_file,
+                Path("/custom/root") / "triggers" / "sales.inbound.json",
+            )
+            self.assertEqual(
+                overridden.webhook_history_file,
+                Path("/custom/priv") / "webhook-deliveries.jsonl",
+            )
+            self.assertEqual(
+                overridden.webhook_state_file,
+                Path("/custom/priv") / "webhook-state.json",
+            )
+
+    def test_trigger_paths_direct_constructor_backcompat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            priv = root / "accounts" / "main" / "private"
+            paths = TriggerPaths(
+                root=root,
+                account="main",
+                private_dir=priv,
+                device_model="dev",
+                rules_file=root / "triggers" / "main.json",
+                action_timeout=60,
+            )
+            self.assertEqual(paths.inbound_hooks_file, root / "triggers" / "main.inbound.json")
+            self.assertEqual(paths.webhook_history_file, priv / "webhook-deliveries.jsonl")
+            self.assertEqual(paths.webhook_state_file, priv / "webhook-state.json")
+            self.assertEqual(paths.webhook, WebhookConfig())
+
+
+class TestWebhookConfig(unittest.TestCase):
+    def test_defaults_and_repr_hides_secret(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            wh = webhook_config(root=root, environ={})
+            self.assertEqual(wh.allow_hosts, ())
+            self.assertEqual(wh.secret, "")
+            self.assertEqual(wh.timeout, 15)
+            self.assertEqual(wh.retries, 3)
+            self.assertEqual(wh.history_limit, 200)
+            self.assertEqual(wh.inbound_hooks_file, root / "triggers" / "main.inbound.json")
+            self.assertEqual(
+                wh.history_file,
+                root / "accounts" / "main" / "private" / "webhook-deliveries.jsonl",
+            )
+
+            with_secret = webhook_config(
+                root=root,
+                environ={"TG_WEBHOOK_SECRET": "do-not-print-in-repr"},
+            )
+            self.assertEqual(with_secret.secret, "do-not-print-in-repr")
+            self.assertNotIn("do-not-print-in-repr", repr(with_secret))
+
+    def test_secret_precedence_file_stripping_and_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            secret_file = root / "wh-secret"
+            secret_file.write_text("file-secret-value\r\n", encoding="utf-8")
+
+            from_file = webhook_config(
+                root=root,
+                environ={
+                    "TG_ACCOUNT_DIR": "work",
+                    "TG_WEBHOOK_ALLOW_HOSTS": "Hooks.Example.com, *.internal.net",
+                    "TG_WEBHOOK_SECRET_FILE": str(secret_file),
+                    "TG_WEBHOOK_TIMEOUT": "25",
+                    "TG_WEBHOOK_RETRIES": "5",
+                    "TG_WEBHOOK_HISTORY_LIMIT": "500",
+                    "TG_INBOUND_HOOKS_FILE": str(root / "custom.inbound.json"),
+                    "TG_WEBHOOK_HISTORY_FILE": str(root / "custom-history.jsonl"),
+                },
+            )
+            self.assertEqual(from_file.allow_hosts, ("hooks.example.com", "*.internal.net"))
+            self.assertEqual(from_file.secret, "file-secret-value")
+            self.assertEqual(from_file.timeout, 25)
+            self.assertEqual(from_file.retries, 5)
+            self.assertEqual(from_file.history_limit, 500)
+            self.assertEqual(from_file.inbound_hooks_file, root / "custom.inbound.json")
+            self.assertEqual(from_file.history_file, root / "custom-history.jsonl")
+
+            env_wins = webhook_config(
+                root=root,
+                environ={
+                    "TG_WEBHOOK_SECRET": "env-secret-value",
+                    "TG_WEBHOOK_SECRET_FILE": str(secret_file),
+                },
+            )
+            self.assertEqual(env_wins.secret, "env-secret-value")
+
+    def test_invalid_numeric_values_raise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for key, bad_val in (
+                ("TG_WEBHOOK_TIMEOUT", "0"),
+                ("TG_WEBHOOK_TIMEOUT", "-2"),
+                ("TG_WEBHOOK_RETRIES", "-1"),
+                ("TG_WEBHOOK_HISTORY_LIMIT", "0"),
+            ):
+                with self.subTest(key=key, bad_val=bad_val):
+                    with self.assertRaises(ValueError):
+                        webhook_config(root=tmp, environ={key: bad_val})
+
+    def test_server_config_populates_webhook_and_preserves_backcompat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            cfg = server_config(
+                root=root,
+                environ={
+                    "TG_WEBHOOK_ALLOW_HOSTS": "hooks.example.com",
+                    "TG_WEBHOOK_SECRET": "srv-secret",
+                },
+            )
+            self.assertEqual(cfg.rules_file, root / "triggers" / "main.json")
+            self.assertEqual(cfg.inbound_hooks_file, root / "triggers" / "main.inbound.json")
+            self.assertEqual(
+                cfg.webhook_history_file,
+                root / "accounts" / "main" / "private" / "webhook-deliveries.jsonl",
+            )
+            self.assertEqual(
+                cfg.webhook_state_file,
+                root / "accounts" / "main" / "private" / "webhook-state.json",
+            )
+            self.assertEqual(cfg.webhook.allow_hosts, ("hooks.example.com",))
+            self.assertEqual(cfg.webhook.secret, "srv-secret")
+
+            direct = ServerConfig(
+                root=root,
+                account="main",
+                script=root / "client" / "tg.py",
+                python=Path(sys.executable),
+                private_dir=root / "accounts" / "main" / "private",
+                timeout=60,
+                outbox_dir=root / "outbox",
+                host="127.0.0.1",
+                port="12020",
+                public_url="http://127.0.0.1:12020",
+                files_url="http://127.0.0.1:12020/files",
+                token_hint="hint",
+            )
+            self.assertEqual(direct.rules_file, root / "triggers" / "main.json")
+            self.assertEqual(direct.inbound_hooks_file, root / "triggers" / "main.inbound.json")
+            self.assertEqual(
+                direct.webhook_history_file,
+                root / "accounts" / "main" / "private" / "webhook-deliveries.jsonl",
+            )
+            self.assertEqual(
+                direct.webhook_state_file,
+                root / "accounts" / "main" / "private" / "webhook-state.json",
+            )
+            self.assertEqual(direct.webhook, WebhookConfig())
 
 
 if __name__ == "__main__":

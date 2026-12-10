@@ -79,4 +79,39 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
             },
             argv=lambda a: ["info", a["target"]],
         ),
+        ToolSpec(
+            name="telegram_folders",
+            description="List Telegram chat folders (dialog filters) and the chat IDs they include or exclude.",
+            input_schema={"type": "object", "properties": {}},
+            argv=lambda a: ["folders"],
+        ),
+        ToolSpec(
+            name="telegram_topics",
+            description="List forum topics in a supergroup/forum chat, optionally filtered by query.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "@username, t.me chat link or numeric id of the forum",
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Filter topics by title substring",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum topics to return (1-100, default 50)",
+                    },
+                },
+                "required": ["target"],
+            },
+            argv=lambda a: [
+                "topics",
+                a["target"],
+                "--limit",
+                str(a["limit"] if a.get("limit") is not None else 50),
+            ]
+            + (["--query", a["query"]] if a.get("query") else []),
+        ),
     ]

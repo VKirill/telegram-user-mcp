@@ -1,6 +1,7 @@
 """Unit tests for messaging.gateway (MessagesGateway and Telethon mappers)."""
 
 import asyncio
+from datetime import datetime, timezone
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock
@@ -182,6 +183,256 @@ class MediaMappersTest(unittest.TestCase):
         html = gateway.rich_input(False, '<b>hi</b>')
         self.assertIsInstance(md, types.InputRichMessageMarkdown)
         self.assertIsInstance(html, types.InputRichMessageHTML)
+
+
+class ChatActionsGatewayTest(unittest.IsolatedAsyncioTestCase):
+    async def test_send_wrappers_forward_reply_to(self):
+        client = SimpleNamespace(
+            send_message=AsyncMock(return_value='sent_msg'),
+            send_file=AsyncMock(return_value='sent_file'),
+        )
+        gw = MessagesGateway(client)
+        await gw.send_message('peer', 'hello', reply_to=77)
+        client.send_message.assert_awaited_once_with('peer', 'hello', reply_to=77)
+        await gw.send_file('peer', '/tmp/a.txt', reply_to=88, caption='cap')
+        client.send_file.assert_awaited_once_with('peer', '/tmp/a.txt', caption='cap', reply_to=88)
+
+    async def test_forward_delete_pin_unpin_and_mark_read(self):
+        client = AsyncMock(return_value='ok')
+        client.delete_messages = AsyncMock(return_value='deleted')
+        client.send_read_acknowledge = AsyncMock(return_value=True)
+        gw = MessagesGateway(client)
+
+        from_peer = types.InputPeerUser(1, 2)
+        to_peer = types.InputPeerSelf()
+        await gw.forward_messages(
+            to_peer,
+            from_peer,
+            [10, 11],
+            silent=True,
+            drop_author=True,
+            drop_media_captions=True,
+            noforwards=True,
+        )
+        fwd_req = client.call_args.args[0]
+        self.assertIsInstance(fwd_req, functions.messages.ForwardMessagesRequest)
+        self.assertEqual(fwd_req.from_peer, from_peer)
+        self.assertEqual(fwd_req.to_peer, to_peer)
+        self.assertEqual(fwd_req.id, [10, 11])
+        self.assertTrue(fwd_req.silent)
+        self.assertTrue(fwd_req.drop_author)
+        self.assertTrue(fwd_req.drop_media_captions)
+        self.assertTrue(fwd_req.noforwards)
+
+        await gw.delete_messages(to_peer, [5, 6], revoke=False)
+        client.delete_messages.assert_awaited_once_with(to_peer, [5, 6], revoke=False)
+
+        await gw.pin_message(to_peer, 9, notify=True, pm_oneside=True)
+        pin_req = client.call_args.args[0]
+        self.assertIsInstance(pin_req, functions.messages.UpdatePinnedMessageRequest)
+        self.assertEqual((pin_req.id, pin_req.silent, pin_req.unpin, pin_req.pm_oneside), (9, None, None, True))
+
+        await gw.unpin_message(to_peer, 9, notify=False)
+        unpin_req = client.call_args.args[0]
+        self.assertIsInstance(unpin_req, functions.messages.UpdatePinnedMessageRequest)
+        self.assertEqual((unpin_req.id, unpin_req.silent, unpin_req.unpin), (9, True, True))
+
+        ok = await gw.mark_read(to_peer, max_id=42, clear_mentions=True, clear_reactions=True)
+        self.assertTrue(ok)
+        client.send_read_acknowledge.assert_awaited_once_with(
+            to_peer, max_id=42, clear_mentions=True, clear_reactions=True
+        )
+
+
+class DraftsReactionsPollsWebAppGatewayTest(unittest.IsolatedAsyncioTestCase):
+    async def test_drafts_get_and_save(self):
+        now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+        drafts_resp = types.Updates(
+            updates=[
+                types.UpdateDraftMessage(
+                    peer=types.PeerUser(123),
+                    draft=types.DraftMessage(
+                        message='unfinished text',
+                        date=now,
+                        no_webpage=True,
+                        reply_to=types.InputReplyToMessage(reply_to_msg_id=55),
+                    ),
+                ),
+                types.UpdateDraftMessage(
+                    peer=types.PeerUser(456),
+                    draft=types.DraftMessageEmpty(date=now),
+                ),
+            ],
+            users=[],
+            chats=[],
+            date=now,
+            seq=1,
+        )
+        client = AsyncMock(side_effect=[drafts_resp, True])
+        gw = MessagesGateway(client)
+        drafts = await gw.get_all_drafts()
+        self.assertIsInstance(client.call_args_list[0].args[0], functions.messages.GetAllDraftsRequest)
+        self.assertEqual(
+            drafts,
+            [
+                {
+                    'chat_id': 123,
+                    'text': 'unfinished text',
+                    'date': now,
+                    'reply_to_msg_id': 55,
+                    'no_webpage': True,
+                }
+            ],
+        )
+
+        peer = types.InputPeerSelf()
+        res = await gw.save_draft(peer, 'hello draft', reply_to=12, no_webpage=True)
+        self.assertTrue(res)
+        save_req = client.call_args_list[1].args[0]
+        self.assertIsInstance(save_req, functions.messages.SaveDraftRequest)
+        self.assertEqual(save_req.message, 'hello draft')
+        self.assertTrue(save_req.no_webpage)
+        self.assertIsInstance(save_req.reply_to, types.InputReplyToMessage)
+        self.assertEqual(save_req.reply_to.reply_to_msg_id, 12)
+
+    async def test_reactions_send_and_list(self):
+        now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+        react_list_resp = types.messages.MessageReactionsList(
+            count=1,
+            reactions=[
+                types.MessagePeerReaction(
+                    peer_id=types.PeerUser(7),
+                    date=now,
+                    reaction=types.ReactionEmoji(emoticon='👍'),
+                    big=False,
+                    unread=False,
+                    my=True,
+                )
+            ],
+            chats=[],
+            users=[types.User(id=7, first_name='Alice', username='alice')],
+            next_offset=None,
+        )
+        client = AsyncMock(side_effect=['ok1', 'ok2', react_list_resp])
+        gw = MessagesGateway(client)
+        peer = types.InputPeerSelf()
+
+        await gw.send_reaction(peer, 10, emoji='🔥', big=True)
+        req1 = client.call_args_list[0].args[0]
+        self.assertIsInstance(req1, functions.messages.SendReactionRequest)
+        self.assertTrue(req1.big)
+        self.assertEqual([r.emoticon for r in req1.reaction], ['🔥'])
+
+        await gw.send_reaction(peer, 10, remove=True)
+        req2 = client.call_args_list[1].args[0]
+        self.assertEqual(req2.reaction, [])
+
+        listed = await gw.get_reactions_list(peer, 10, emoji='👍', limit=25)
+        req3 = client.call_args_list[2].args[0]
+        self.assertIsInstance(req3, functions.messages.GetMessageReactionsListRequest)
+        self.assertEqual(req3.limit, 25)
+        self.assertEqual(req3.reaction.emoticon, '👍')
+        self.assertEqual(listed['count'], 1)
+        self.assertEqual(listed['reactions'][0]['reaction'], '👍')
+        self.assertEqual(listed['reactions'][0]['sender']['username'], 'alice')
+        self.assertTrue(listed['reactions'][0]['my'])
+
+    async def test_poll_create_vote_and_results(self):
+        poll_upd = types.UpdateMessagePoll(
+            poll_id=999,
+            results=types.PollResults(
+                total_voters=3,
+                results=[
+                    types.PollAnswerVoters(option=b'0', voters=1, chosen=False),
+                    types.PollAnswerVoters(option=b'1', voters=2, chosen=True, correct=True),
+                ],
+                solution='Because',
+            ),
+        )
+        updates = types.Updates(updates=[poll_upd], users=[], chats=[], date=None, seq=1)
+        client = AsyncMock(side_effect=[updates, updates])
+        client.send_file = AsyncMock(return_value=SimpleNamespace(id=55))
+        gw = MessagesGateway(client)
+        peer = types.InputPeerSelf()
+
+        sent = await gw.create_poll(
+            peer,
+            'Best?',
+            ['One', 'Two'],
+            quiz=True,
+            correct_option=1,
+            public_voters=True,
+            silent=True,
+        )
+        self.assertEqual(sent.id, 55)
+        media = client.send_file.call_args.args[1]
+        self.assertIsInstance(media, types.InputMediaPoll)
+        self.assertEqual(media.correct_answers, [1])
+        self.assertIsInstance(media.poll.question, types.TextWithEntities)
+        self.assertEqual(media.poll.question.text, 'Best?')
+        self.assertEqual([a.option for a in media.poll.answers], [b'0', b'1'])
+        self.assertEqual([a.text.text for a in media.poll.answers], ['One', 'Two'])
+        self.assertTrue(media.poll.quiz)
+        self.assertTrue(media.poll.public_voters)
+        self.assertTrue(client.send_file.call_args.kwargs['silent'])
+
+        voted = await gw.vote_poll(peer, 55, [b'1'])
+        vote_req = client.call_args_list[0].args[0]
+        self.assertIsInstance(vote_req, functions.messages.SendVoteRequest)
+        self.assertEqual(vote_req.options, [b'1'])
+        self.assertEqual(voted['total_voters'], 3)
+        self.assertEqual(voted['results'][1]['option'], '1')
+        self.assertTrue(voted['results'][1]['chosen'])
+
+        results = await gw.get_poll_results(peer, 55, poll_hash=123)
+        res_req = client.call_args_list[1].args[0]
+        self.assertIsInstance(res_req, functions.messages.GetPollResultsRequest)
+        self.assertEqual(res_req.poll_hash, 123)
+        self.assertEqual(results['solution'], 'Because')
+
+    async def test_open_webapp_all_four_modes(self):
+        bot_peer = types.InputPeerUser(777, 888)
+        chat_peer = types.InputPeerSelf()
+        res = types.WebViewResultUrl(
+            url='https://miniapp.example/#tgWebAppData=secret',
+            query_id=4242,
+            fullsize=True,
+        )
+        client = AsyncMock(return_value=res)
+        client.get_input_entity = AsyncMock(return_value=bot_peer)
+        gw = MessagesGateway(client)
+
+        out_btn = await gw.open_webapp(
+            mode='button',
+            bot='@bot',
+            peer=chat_peer,
+            url='https://miniapp.example/',
+            start_param='go',
+            platform='macos',
+            compact=True,
+        )
+        req_btn = client.call_args_list[0].args[0]
+        self.assertIsInstance(req_btn, functions.messages.RequestWebViewRequest)
+        self.assertEqual(req_btn.url, 'https://miniapp.example/')
+        self.assertEqual(req_btn.platform, 'macos')
+        self.assertTrue(req_btn.compact)
+        self.assertEqual(out_btn['query_id'], 4242)
+
+        await gw.open_webapp(mode='main', bot='@bot', peer=chat_peer, platform='web')
+        req_main = client.call_args_list[1].args[0]
+        self.assertIsInstance(req_main, functions.messages.RequestMainWebViewRequest)
+
+        await gw.open_webapp(mode='app', bot='@bot', peer=chat_peer, short_name='mini', platform='ios')
+        req_app = client.call_args_list[2].args[0]
+        self.assertIsInstance(req_app, functions.messages.RequestAppWebViewRequest)
+        self.assertIsInstance(req_app.app, types.InputBotAppShortName)
+        self.assertIsInstance(req_app.app.bot_id, types.InputUser)
+        self.assertEqual(req_app.app.short_name, 'mini')
+
+        await gw.open_webapp(mode='simple', bot='@bot', url='https://miniapp.example/', platform='tdesktop')
+        req_simple = client.call_args_list[3].args[0]
+        self.assertIsInstance(req_simple, functions.messages.RequestSimpleWebViewRequest)
+        self.assertEqual(req_simple.url, 'https://miniapp.example/')
 
 
 if __name__ == '__main__':

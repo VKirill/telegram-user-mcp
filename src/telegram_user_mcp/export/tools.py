@@ -10,8 +10,10 @@ from typing import Any
 
 from telegram_user_mcp.export.models import JOB_RE, new_job_id
 from telegram_user_mcp.infrastructure.client_process import ToolContext, ToolSpec
+from telegram_user_mcp.infrastructure.errors import UserError
 from telegram_user_mcp.infrastructure.logging import get_logger
 from telegram_user_mcp.infrastructure.outbox import ttl_seconds
+from telegram_user_mcp.infrastructure.webhooks import validate_webhook_url
 
 _logger = get_logger(__name__)
 
@@ -81,6 +83,17 @@ class ExportJobs:
 
     def start(self, a: dict[str, Any]) -> str:
         """Spawn a detached export job and wait briefly for early failures."""
+        webhook_url = a.get("webhook_url")
+        if webhook_url is not None:
+            try:
+                validate_webhook_url(webhook_url, self._ctx.config.webhook.allow_hosts)
+            except UserError as exc:
+                _logger.warning(
+                    "export webhook rejected error=%s",
+                    exc.code or type(exc).__name__,
+                )
+                raise ValueError(str(exc)) from exc
+
         target = a["target"]
         job = new_job_id()
         job_dir = self._exports_dir / job
@@ -101,9 +114,15 @@ class ExportJobs:
             argv.append("--keep-files")
         if a.get("transcribe"):
             argv.append("--transcribe")
+        if webhook_url is not None:
+            argv += ["--webhook-url", webhook_url]
+            if not self._ctx.local:
+                argv += ["--public-files-url", self._ctx.config.files_url]
 
         proc = self._ctx.runner.spawn_detached(argv, job_dir / "export.log")
         _logger.info("export job %s started pid=%d", job, proc.pid)
+        if webhook_url is not None:
+            _logger.info("export webhook scheduled event=export job=%s", job)
 
         # Catch quick failures (bad target, not logged in) so the caller sees them at once.
         for _ in range(16):
@@ -250,6 +269,12 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
                         "description": (
                             "true: add Telegram's transcription of voice and video messages "
                             "(Premium; without it stops after the free weekly quota)"
+                        ),
+                    },
+                    "webhook_url": {
+                        "type": "string",
+                        "description": (
+                            "Optional allowlisted http(s) URL to receive a callback when the export finishes"
                         ),
                     },
                 },

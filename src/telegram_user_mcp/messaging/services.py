@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import os
 import random
 import sys
@@ -12,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ..infrastructure.errors import UserError
+from ..infrastructure.logging import get_logger
 from ..infrastructure.output import emit
 from ..infrastructure.telegram.rpc_errors import rpc_code
 from .models import (
@@ -20,12 +20,18 @@ from .models import (
     button_kind,
     message_text,
     pick_button,
+    resolve_poll_vote_options,
     rich_text,
     schedule_label,
+    validate_draft,
+    validate_message_ids,
+    validate_poll,
+    validate_reaction,
     validate_rich_target,
+    validate_webapp_request,
 )
 
-log = logging.getLogger(__name__)
+log = get_logger(__name__)
 
 
 class ReadService:
@@ -471,3 +477,490 @@ class TranscribeService:
         """Request transcription and emit the result."""
         peer, _, _ = await self._gateway.resolve(args.target)
         emit(await self._gateway.transcribe(peer, args.message_id, args.wait))
+
+
+class ChatActionsService:
+    """Forward, delete, pin/unpin, and mark-read operations on chat messages."""
+
+    def __init__(self, gateway: Any) -> None:
+        self._gateway = gateway
+
+    async def forward(self, args: Any) -> None:
+        """Preview or execute forwarding messages between chats."""
+        ids = validate_message_ids(args.message_ids)
+        log.debug("forward entry count=%d", len(ids))
+        from_peer, _, _ = await self._gateway.resolve(args.from_target)
+        to_peer, _, _ = await self._gateway.resolve(args.to_target)
+        silent = bool(getattr(args, "silent", False))
+        drop_author = bool(getattr(args, "drop_author", False))
+        drop_media_captions = bool(getattr(args, "drop_media_captions", False))
+        noforwards = bool(getattr(args, "noforwards", False))
+        record: dict[str, Any] = dict(
+            operation="forward",
+            from_target=args.from_target,
+            to_target=args.to_target,
+            message_ids=ids,
+            count=len(ids),
+            silent=silent,
+            drop_author=drop_author,
+            drop_media_captions=drop_media_captions,
+            noforwards=noforwards,
+        )
+        if not getattr(args, "execute", False):
+            log.debug("dry run forward count=%d", len(ids))
+            emit(
+                dict(
+                    record,
+                    dry_run=True,
+                    note="Nothing forwarded. Check source, destination, and message_ids, then repeat with execute: true (--execute on the command line).",
+                )
+            )
+            return
+        result = await self._gateway.forward_messages(
+            to_peer,
+            from_peer,
+            ids,
+            silent=silent,
+            drop_author=drop_author,
+            drop_media_captions=drop_media_captions,
+            noforwards=noforwards,
+        )
+        forwarded_ids = self._gateway.sent_ids(result)
+        log.info("forward executed count=%d forwarded=%d", len(ids), len(forwarded_ids))
+        emit(dict(record, status="forwarded", forwarded_message_ids=forwarded_ids))
+
+    async def delete(self, args: Any) -> None:
+        """Preview or execute deleting messages in a chat."""
+        ids = validate_message_ids(args.message_ids)
+        revoke = bool(getattr(args, "revoke", True))
+        log.debug("delete entry count=%d revoke=%s", len(ids), revoke)
+        peer, _, _ = await self._gateway.resolve(args.target)
+        record: dict[str, Any] = dict(
+            operation="delete",
+            target=args.target,
+            message_ids=ids,
+            count=len(ids),
+            revoke=revoke,
+        )
+        if not getattr(args, "execute", False):
+            log.debug("dry run delete count=%d", len(ids))
+            emit(
+                dict(
+                    record,
+                    dry_run=True,
+                    note="Nothing deleted. Repeat with execute: true (--execute on the command line).",
+                )
+            )
+            return
+        await self._gateway.delete_messages(peer, ids, revoke=revoke)
+        log.info("delete executed count=%d revoke=%s", len(ids), revoke)
+        emit(dict(record, status="deleted"))
+
+    async def pin(self, args: Any) -> None:
+        """Preview or execute pinning/unpinning a message in a chat."""
+        unpin = bool(getattr(args, "unpin", False))
+        op = "unpin" if unpin else "pin"
+        notify = bool(getattr(args, "notify", False))
+        pm_oneside = bool(getattr(args, "pm_oneside", False))
+        log.debug("%s entry message_id=%d", op, args.message_id)
+        peer, _, _ = await self._gateway.resolve(args.target)
+        record: dict[str, Any] = dict(
+            operation=op,
+            target=args.target,
+            message_id=args.message_id,
+            notify=notify,
+            pm_oneside=pm_oneside,
+        )
+        if not getattr(args, "execute", False):
+            log.debug("dry run %s message_id=%d", op, args.message_id)
+            emit(
+                dict(
+                    record,
+                    dry_run=True,
+                    note="Nothing changed. Repeat with execute: true (--execute on the command line).",
+                )
+            )
+            return
+        if unpin:
+            await self._gateway.unpin_message(peer, args.message_id, notify=notify)
+        else:
+            await self._gateway.pin_message(
+                peer, args.message_id, notify=notify, pm_oneside=pm_oneside
+            )
+        log.info("%s executed message_id=%d", op, args.message_id)
+        emit(dict(record, status="unpinned" if unpin else "pinned"))
+
+    async def mark_read(self, args: Any) -> None:
+        """Preview or execute marking messages/mentions/reactions as read."""
+        max_id = getattr(args, "max_id", None)
+        clear_mentions = bool(getattr(args, "clear_mentions", False))
+        clear_reactions = bool(getattr(args, "clear_reactions", False))
+        log.debug("mark_read entry max_id=%s", max_id)
+        peer, _, _ = await self._gateway.resolve(args.target)
+        record: dict[str, Any] = dict(
+            operation="mark_read",
+            target=args.target,
+            max_id=max_id,
+            clear_mentions=clear_mentions,
+            clear_reactions=clear_reactions,
+        )
+        if not getattr(args, "execute", False):
+            log.debug("dry run mark_read max_id=%s", max_id)
+            emit(
+                dict(
+                    record,
+                    dry_run=True,
+                    note="Nothing marked read. Repeat with execute: true (--execute on the command line).",
+                )
+            )
+            return
+        ok = await self._gateway.mark_read(
+            peer,
+            max_id=max_id,
+            clear_mentions=clear_mentions,
+            clear_reactions=clear_reactions,
+        )
+        log.info("mark_read executed max_id=%s ok=%s", max_id, bool(ok))
+        emit(dict(record, status="marked_read" if ok else "unchanged"))
+
+
+class DraftsService:
+    """List and save/clear cloud message drafts."""
+
+    def __init__(self, gateway: Any) -> None:
+        self._gateway = gateway
+
+    async def list(self, args: Any) -> None:
+        """Emit all cloud drafts across chats."""
+        del args
+        log.debug("drafts entry")
+        drafts = await self._gateway.get_all_drafts()
+        for draft in drafts:
+            emit(draft)
+        emit(dict(drafts=len(drafts)))
+
+    async def save(self, args: Any) -> None:
+        """Preview or execute saving/clearing a chat draft without logging draft text."""
+        clear = bool(getattr(args, "clear", False))
+        text = validate_draft(getattr(args, "text", None), clear=clear)
+        reply_to = getattr(args, "reply_to", None)
+        no_webpage = bool(getattr(args, "no_webpage", False))
+        log.debug("draft_save entry clear=%s chars=%d", clear, len(text))
+        peer, _, _ = await self._gateway.resolve(args.target)
+        record: dict[str, Any] = dict(
+            operation="draft_save",
+            target=args.target,
+            clear=clear,
+            text_chars=len(text),
+            reply_to=reply_to,
+            no_webpage=no_webpage,
+        )
+        if not getattr(args, "execute", False):
+            log.debug("dry run draft_save clear=%s chars=%d", clear, len(text))
+            emit(
+                dict(
+                    record,
+                    dry_run=True,
+                    note="Nothing saved. Repeat with execute: true (--execute on the command line).",
+                )
+            )
+            return
+        ok = await self._gateway.save_draft(
+            peer, text, reply_to=reply_to, no_webpage=no_webpage
+        )
+        log.info("draft_save executed clear=%s chars=%d", clear, len(text))
+        emit(dict(record, status="cleared" if clear else "saved", ok=bool(ok)))
+
+
+class ReactionsService:
+    """Send/remove emoji reactions and inspect message reaction lists."""
+
+    def __init__(self, gateway: Any) -> None:
+        self._gateway = gateway
+
+    async def react(self, args: Any) -> None:
+        """Preview or execute setting/removing a reaction on a message."""
+        remove = bool(getattr(args, "remove", False))
+        big = bool(getattr(args, "big", False))
+        emoji = validate_reaction(getattr(args, "emoji", None), remove=remove)
+        log.debug("react entry message_id=%d remove=%s", args.message_id, remove)
+        peer, _, _ = await self._gateway.resolve(args.target)
+        record: dict[str, Any] = dict(
+            operation="react",
+            target=args.target,
+            message_id=args.message_id,
+            emoji=emoji,
+            remove=remove,
+            big=big,
+        )
+        if not getattr(args, "execute", False):
+            log.debug("dry run react message_id=%d remove=%s", args.message_id, remove)
+            emit(
+                dict(
+                    record,
+                    dry_run=True,
+                    note="Nothing sent. Repeat with execute: true (--execute on the command line).",
+                )
+            )
+            return
+        await self._gateway.send_reaction(
+            peer, args.message_id, emoji=emoji, remove=remove, big=big
+        )
+        log.info("react executed message_id=%d remove=%s", args.message_id, remove)
+        emit(dict(record, status="removed" if remove else "reacted"))
+
+    async def list(self, args: Any) -> None:
+        """Emit who reacted to a message."""
+        emoji = getattr(args, "emoji", None)
+        limit = getattr(args, "limit", 50)
+        log.debug("reactions entry message_id=%d limit=%d", args.message_id, limit)
+        peer, _, _ = await self._gateway.resolve(args.target)
+        data = await self._gateway.get_reactions_list(
+            peer, args.message_id, emoji=emoji, limit=limit
+        )
+        emit(dict(target=args.target, message_id=args.message_id, **data))
+
+
+def _enrich_poll_results(res: dict[str, Any], answers: list[dict[str, Any]]) -> dict[str, Any]:
+    if not isinstance(res, dict):
+        return res
+    text_by_option = {
+        a["option"].decode("utf-8", errors="replace"): a["text"]
+        for a in answers
+        if isinstance(a.get("option"), (bytes, bytearray))
+    }
+    rows = res.get("results")
+    if isinstance(rows, list):
+        enriched = []
+        for row in rows:
+            if isinstance(row, dict) and row.get("text") is None and row.get("option") in text_by_option:
+                row = dict(row, text=text_by_option[row["option"]])
+            enriched.append(row)
+        return dict(res, results=enriched)
+    return res
+
+
+class PollsService:
+    """Create polls/quizzes, vote on polls, and inspect poll results."""
+
+    def __init__(self, gateway: Any) -> None:
+        self._gateway = gateway
+
+    async def create(self, args: Any) -> None:
+        """Preview or execute creating a poll without logging the poll question."""
+        multiple_choice = bool(getattr(args, "multiple_choice", False))
+        quiz = bool(getattr(args, "quiz", False))
+        correct_option = getattr(args, "correct_option", None)
+        public_voters = bool(getattr(args, "public_voters", False))
+        silent = bool(getattr(args, "silent", False))
+        question, options = validate_poll(
+            args.question,
+            args.options,
+            multiple_choice=multiple_choice,
+            quiz=quiz,
+            correct_option=correct_option,
+        )
+        log.debug("poll_create entry options=%d quiz=%s", len(options), quiz)
+        peer, _, _ = await self._gateway.resolve(args.target)
+        record: dict[str, Any] = dict(
+            operation="poll_create",
+            target=args.target,
+            option_count=len(options),
+            quiz=quiz,
+            multiple_choice=multiple_choice,
+            public_voters=public_voters,
+            silent=silent,
+        )
+        if not getattr(args, "execute", False):
+            log.debug("dry run poll_create options=%d quiz=%s", len(options), quiz)
+            emit(
+                dict(
+                    record,
+                    question=question,
+                    options=options,
+                    correct_option=correct_option,
+                    dry_run=True,
+                    note="Nothing created. Repeat with execute: true (--execute on the command line).",
+                )
+            )
+            return
+        sent = await self._gateway.create_poll(
+            peer,
+            question,
+            options,
+            multiple_choice=multiple_choice,
+            quiz=quiz,
+            correct_option=correct_option,
+            public_voters=public_voters,
+            silent=silent,
+        )
+        msg_id = getattr(sent, "id", None)
+        if msg_id is None and hasattr(self._gateway, "sent_ids"):
+            ids = self._gateway.sent_ids(sent)
+            msg_id = ids[0] if ids else None
+        log.info(
+            "poll_create executed message_id=%s options=%d quiz=%s",
+            msg_id,
+            len(options),
+            quiz,
+        )
+        emit(
+            dict(
+                record,
+                status="created",
+                message_id=msg_id,
+                question=question,
+                options=options,
+            )
+        )
+
+    async def vote(self, args: Any) -> None:
+        """Preview or execute voting in a poll."""
+        option_indices = getattr(args, "option_indices", None)
+        option_texts = getattr(args, "option_texts", None)
+        log.debug("poll_vote entry message_id=%d", args.message_id)
+        peer, _, _ = await self._gateway.resolve(args.target)
+        m = await self._gateway.get_messages(peer, ids=args.message_id)
+        if not m:
+            raise UserError("Message unavailable or deleted")
+        poll_data = self._gateway.poll_info(m)
+        if not poll_data:
+            raise UserError("Message does not contain a poll")
+        if poll_data.get("closed"):
+            raise UserError("This poll is closed")
+        selected_bytes = resolve_poll_vote_options(
+            poll_data["answers"],
+            option_indices=option_indices,
+            option_texts=option_texts,
+            multiple_choice=bool(poll_data.get("multiple_choice")),
+        )
+        selected_labels = [
+            a["text"] for a in poll_data["answers"] if a["option"] in selected_bytes
+        ]
+        record: dict[str, Any] = dict(
+            operation="poll_vote",
+            target=args.target,
+            message_id=args.message_id,
+            poll_id=poll_data.get("id"),
+            selected_options=selected_labels,
+        )
+        if not getattr(args, "execute", False):
+            log.debug("dry run poll_vote message_id=%d choices=%d", args.message_id, len(selected_bytes))
+            emit(
+                dict(
+                    record,
+                    available_options=[a["text"] for a in poll_data["answers"]],
+                    dry_run=True,
+                    note="Vote not cast. Repeat with execute: true (--execute on the command line).",
+                )
+            )
+            return
+        res = await self._gateway.vote_poll(peer, args.message_id, selected_bytes)
+        res = _enrich_poll_results(res, poll_data["answers"])
+        log.info("poll_vote executed message_id=%d choices=%d", args.message_id, len(selected_bytes))
+        emit(dict(record, status="voted", results=res))
+
+    async def results(self, args: Any) -> None:
+        """Fetch and emit current results for a poll message."""
+        log.debug("poll_results entry message_id=%d", args.message_id)
+        peer, _, _ = await self._gateway.resolve(args.target)
+        m = await self._gateway.get_messages(peer, ids=args.message_id)
+        if not m:
+            raise UserError("Message unavailable or deleted")
+        poll_data = self._gateway.poll_info(m)
+        if not poll_data:
+            raise UserError("Message does not contain a poll")
+        res = await self._gateway.get_poll_results(
+            peer,
+            args.message_id,
+            poll_hash=poll_data.get("hash", 0),
+        )
+        res = _enrich_poll_results(res, poll_data["answers"])
+        emit(
+            dict(
+                target=args.target,
+                message_id=args.message_id,
+                poll_id=poll_data.get("id"),
+                question=poll_data.get("question"),
+                closed=poll_data.get("closed"),
+                quiz=poll_data.get("quiz"),
+                multiple_choice=poll_data.get("multiple_choice"),
+                **res,
+            )
+        )
+
+
+class WebAppService:
+    """Open Telegram Mini Apps (WebView) without logging or persisting signed URLs."""
+
+    def __init__(self, gateway: Any) -> None:
+        self._gateway = gateway
+
+    async def open(self, args: Any) -> None:
+        """Validate, dry-run, or request a signed Mini App launch URL."""
+        start_param = getattr(args, "start_param", None)
+        compact = bool(getattr(args, "compact", False))
+        validated = validate_webapp_request(
+            mode=args.mode,
+            bot=args.bot,
+            peer=getattr(args, "peer", None),
+            url=getattr(args, "url", None),
+            short_name=getattr(args, "short_name", None),
+            platform=getattr(args, "platform", "web"),
+        )
+        log.debug(
+            "open_webapp entry mode=%s bot=%s platform=%s",
+            validated["mode"],
+            validated["bot"],
+            validated["platform"],
+        )
+        record: dict[str, Any] = dict(
+            operation="open_webapp",
+            mode=validated["mode"],
+            bot=validated["bot"],
+            peer=validated["peer"],
+            short_name=validated["short_name"],
+            platform=validated["platform"],
+            compact=compact,
+            has_start_param=bool(start_param),
+        )
+        if not getattr(args, "execute", False):
+            log.debug("dry run open_webapp mode=%s bot=%s", validated["mode"], validated["bot"])
+            emit(
+                dict(
+                    record,
+                    url=validated["url"],
+                    dry_run=True,
+                    note="No Mini App session minted. Repeat with execute: true (--execute on the command line) to request a signed launch URL.",
+                )
+            )
+            return
+
+        peer_input = None
+        if validated["peer"] is not None:
+            peer_input, _, _ = await self._gateway.resolve(validated["peer"])
+
+        res = await self._gateway.open_webapp(
+            mode=validated["mode"],
+            bot=validated["bot"],
+            peer=peer_input,
+            url=validated["url"],
+            short_name=validated["short_name"],
+            start_param=start_param,
+            platform=validated["platform"],
+            compact=compact,
+        )
+        log.info("open_webapp mode=%s bot=%s", validated["mode"], validated["bot"])
+        emit(
+            dict(
+                record,
+                status="opened",
+                url=res["url"],
+                query_id=res.get("query_id"),
+                fullsize=res.get("fullsize"),
+                security_warning=(
+                    "Signed Mini App URL contains temporary user auth parameters; "
+                    "do not log, persist to disk, or share it."
+                ),
+            )
+        )

@@ -25,12 +25,12 @@ telegram-user-mcp/
 ├── src/telegram_user_mcp/
 │   ├── server_app.py      # MCP server wiring, tool registry, stdio/HTTP entry points
 │   ├── client_main.py     # Telethon CLI entry point and subcommand dispatch
-│   ├── account/           # Account status, login, dialogs, search, info, history
-│   ├── messaging/         # Rich messages, edit, click, scheduled, transcribe, post
-│   ├── files/             # Outbox-restricted file sends and media downloads
-│   ├── export/            # Background full-chat export job
-│   ├── triggers/          # Incoming-message trigger listener and rule matching
-│   └── infrastructure/    # Config, CLI/output/logging, errors, outbox, client_process, mcp/, telegram/
+│   ├── account/           # Account status, login, dialogs, info, folders, topics, plus search/history MCP tool specs
+│   ├── messaging/         # Client search/history reads, rich messages, edit, click, actions, drafts, reactions, polls, Mini Apps
+│   ├── files/             # Outbox-restricted file sends (albums, voice, video notes) and media downloads
+│   ├── export/            # Background full-chat export job and completion webhooks
+│   ├── triggers/          # Realtime events, scheduled digests, MCP webhook CRUD tools (tools.py), inbound hooks
+│   └── infrastructure/    # Config, CLI/output/logging, errors, outbox, webhooks, client_process, mcp/, telegram/
 ├── tests/                 # Unified unittest suite (including test_architecture.py)
 ├── skills/                # Agent skills shipped to users (telegram-user, telegram-rich-messages)
 ├── examples/              # launchd/systemd units, MCP client config, triggers example
@@ -42,7 +42,7 @@ telegram-user-mcp/
 └── README.md              # Landing page: features, quick start, docs index
 ```
 
-Runtime folders created at install time and ignored by git: `accounts/<name>/private/` (session and credentials), `outbox/` (file exchange, downloads, exports), `triggers/*.json` (trigger rules), `venv/`.
+Runtime folders created at install time and ignored by git: `accounts/<name>/private/` (session, credentials, webhook state and delivery history), `outbox/` (file exchange, downloads, exports), `triggers/*.json` (trigger rules, schedules, and inbound hooks), `venv/`.
 
 ## Key Entry Points
 
@@ -64,8 +64,9 @@ Runtime folders created at install time and ignored by git: `accounts/<name>/pri
 | Getting Started | docs/getting-started.md | Install, login, run, connect, uninstall |
 | Tools | docs/tools.md | All tools, files, scheduling, transcription, skills |
 | Rich Messages | docs/rich-messages.md | Rich Message syntax and limits |
-| Exporting a Chat | docs/export.md | Background export and result.json format |
-| Triggers | docs/triggers.md | Incoming-message trigger rules |
+| Exporting a Chat | docs/export.md | Background export, result.json format, and callbacks |
+| Triggers | docs/triggers.md | Incoming-message trigger rules and CLI simulation |
+| Webhooks | docs/webhooks.md | 4-level webhooks, schedules, inbound HTTP hooks, security |
 | Configuration | docs/configuration.md | Environment variables |
 | Development | docs/development.md | Code layout and tests |
 | Agent skills | skills/*/SKILL.md | How agents use the MCP tools (shipped to users) |

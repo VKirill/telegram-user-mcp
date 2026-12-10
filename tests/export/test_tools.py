@@ -2,6 +2,7 @@
 # ported from tests/test_export_jobs.py and tg_mcp_http.py
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
@@ -10,11 +11,14 @@ import textwrap
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from telegram_user_mcp.export.models import JOB_RE
 from telegram_user_mcp.export.tools import is_active_job, tools
 from telegram_user_mcp.infrastructure.client_process import ClientRunner, ToolContext
-from telegram_user_mcp.infrastructure.config import ServerConfig
+from telegram_user_mcp.infrastructure.config import ServerConfig, WebhookConfig
+from telegram_user_mcp.infrastructure.logging import configure_logging
+from telegram_user_mcp.server_app import ServerApp
 
 FAKE_OK = textwrap.dedent("""
     import json, os, sys
@@ -37,7 +41,12 @@ class ExportToolsTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def _make_ctx(self, script: Path, local: bool = False) -> ToolContext:
+    def _make_ctx(
+        self,
+        script: Path,
+        local: bool = False,
+        webhook: WebhookConfig | None = None,
+    ) -> ToolContext:
         cfg = ServerConfig(
             root=self.tmp,
             account="main",
@@ -51,6 +60,7 @@ class ExportToolsTests(unittest.TestCase):
             public_url="http://server:12020",
             files_url="http://server:12020/files",
             token_hint="token in .env",
+            webhook=webhook or WebhookConfig(),
         )
         return ToolContext(config=cfg, runner=ClientRunner(cfg), local=local)
 
@@ -135,6 +145,64 @@ class ExportToolsTests(unittest.TestCase):
         self.assertTrue(is_active_job(active_job / "files", ttl=60, now=now))
         self.assertFalse(is_active_job(stale_job, ttl=60, now=now))
         self.assertFalse(is_active_job(exports, ttl=60, now=now))
+
+    def test_webhook_url_rejected_before_spawning_worker(self) -> None:
+        self.script.write_text(FAKE_OK, encoding="utf-8")
+        ctx = self._make_ctx(self.script, webhook=WebhookConfig(allow_hosts=("hooks.example.com",)))
+        by_name = {spec.name: spec for spec in tools(ctx)}
+        self.assertEqual(by_name["telegram_export"].input_schema["properties"]["webhook_url"]["type"], "string")
+
+        log_buf = io.StringIO()
+        configure_logging(default_level="INFO", stream=log_buf, environ={"TG_LOG_LEVEL": "INFO"})
+        with patch.object(ctx.runner, "spawn_detached") as spawn_mock:
+            with self.assertRaises(ValueError):
+                by_name["telegram_export"].handler(
+                    {"target": "@chat", "webhook_url": "https://evil.example.com/hook?token=TOP_SECRET_Q"},
+                    ctx,
+                )
+            spawn_mock.assert_not_called()
+
+        app = ServerApp(ctx.config, runner=ctx.runner)
+        with patch.object(ctx.runner, "spawn_detached") as spawn_mock:
+            err_result = app.call_tool(
+                "telegram_export",
+                {"target": "@chat", "webhook_url": "https://evil.example.com/hook?token=TOP_SECRET_Q"},
+            )
+            spawn_mock.assert_not_called()
+        self.assertTrue(err_result is not None and err_result.startswith("Error:"))
+        self.assertFalse((ctx.config.outbox_dir / "exports").exists())
+        logs = log_buf.getvalue()
+        self.assertIn("WARNING telegram_user_mcp.export.tools:", logs)
+        self.assertNotIn("TOP_SECRET_Q", logs)
+
+    def test_webhook_url_allowed_passes_cli_flags_and_public_files_url(self) -> None:
+        self.script.write_text(FAKE_OK, encoding="utf-8")
+        wh = WebhookConfig(allow_hosts=("hooks.example.com",))
+        for local, expect_public in ((False, True), (True, False)):
+            with self.subTest(local=local):
+                ctx = self._make_ctx(self.script, local=local, webhook=wh)
+                by_name = {spec.name: spec for spec in tools(ctx)}
+                started = json.loads(
+                    by_name["telegram_export"].handler(
+                        {"target": "@chat", "webhook_url": "https://hooks.example.com/cb"},
+                        ctx,
+                    )
+                )
+                job = started["job"]
+                state = {}
+                for _ in range(20):
+                    state = json.loads(by_name["telegram_export_status"].handler({"job": job}, ctx))
+                    if state["status"] == "done":
+                        break
+                    time.sleep(0.1)
+                self.assertEqual(state["status"], "done")
+                self.assertIn("--webhook-url", state["argv"])
+                self.assertIn("https://hooks.example.com/cb", state["argv"])
+                if expect_public:
+                    self.assertIn("--public-files-url", state["argv"])
+                    self.assertIn("http://server:12020/files", state["argv"])
+                else:
+                    self.assertNotIn("--public-files-url", state["argv"])
 
 
 if __name__ == "__main__":

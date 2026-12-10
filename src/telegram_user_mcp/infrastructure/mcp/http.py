@@ -49,6 +49,7 @@ def make_handler(
     token: str,
     ttl_seconds: float,
     keep: Callable[[Path], bool] | None = None,
+    hook_handler: Callable[[str, Mapping[str, str], bytes], tuple[int, dict[str, Any]]] | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     """Build a request handler class bound to the given app, outbox, and auth settings."""
     outbox_dir = Path(outbox)
@@ -117,9 +118,22 @@ def make_handler(
             self.fail(404, "not found")
 
         def do_POST(self) -> None:
+            path = self.route()
+            if path.startswith("/hooks/"):
+                if hook_handler is None:
+                    return self.fail(404, "not found")
+                name = unquote(path[len("/hooks/"):])
+                if not NAME_RE.fullmatch(name):
+                    return self.fail(400, "bad hook name")
+                length = self.body_length(MAX_RPC_BYTES)
+                if length is None:
+                    return
+                raw_body = self.rfile.read(length)
+                status, resp_body = hook_handler(name, self.headers, raw_body)
+                return self.send_json(status, resp_body)
             if not self.authorized():
                 return
-            if self.route().startswith("/files"):
+            if path.startswith("/files"):
                 return self.fail(405, "use PUT to upload")
             length = self.body_length(MAX_RPC_BYTES)
             if length is None:
@@ -222,8 +236,9 @@ def serve_http(
     token: str,
     ttl_seconds: float,
     keep: Callable[[Path], bool] | None = None,
+    hook_handler: Callable[[str, Mapping[str, str], bytes], tuple[int, dict[str, Any]]] | None = None,
 ) -> None:
     """Start the HTTP MCP server and serve until interrupted."""
     outbox_base(outbox)
-    handler = make_handler(app, outbox, token, ttl_seconds, keep=keep)
+    handler = make_handler(app, outbox, token, ttl_seconds, keep=keep, hook_handler=hook_handler)
     Server((host, port), handler).serve_forever()
