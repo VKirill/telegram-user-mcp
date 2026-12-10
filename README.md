@@ -45,9 +45,9 @@ Then it reads the chat with `telegram_history`, downloads the file with `telegra
 ## How it works
 
 ```
-MCP client ──HTTP + Bearer──▶ tg_mcp_http.py ──▶ tg_mcp.py ──runs──▶ client/tg.py (Telethon, one call = one process)
-                                   │                                        │
-                                   └── /files ◀──▶ outbox/ ◀────────────────┘ (uploads to send, downloads to fetch)
+MCP client ──HTTP + Bearer──▶ tg_mcp_http.py / tg_mcp.py ──▶ src/telegram_user_mcp/server_app ──runs──▶ client/tg.py ──▶ src/telegram_user_mcp/client_main (Telethon, one call = one process)
+                                                                    │                                        │
+                                                                    └── /files ◀──▶ outbox/ ◀────────────────┘ (uploads to send, downloads to fetch)
 
 tg_triggers.py ── live updates ──▶ rules in triggers/<account>.json ──▶ your command
 ```

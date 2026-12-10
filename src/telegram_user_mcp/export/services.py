@@ -1,0 +1,314 @@
+"""Chat export business logic and streaming job state."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import time
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from telegram_user_mcp.export.gateway import chat_record, export_record, media_kind
+from telegram_user_mcp.export.models import EXPORT_FORMAT
+from telegram_user_mcp.files import media_ext, rich_media, safe_name
+from telegram_user_mcp.infrastructure.errors import UserError
+from telegram_user_mcp.infrastructure.logging import get_logger
+from telegram_user_mcp.infrastructure.telegram.rpc_errors import flood_wait_seconds
+
+log = get_logger(__name__)
+
+
+class ExportJob:
+    """result.json is written as a stream: a crash or cancel still leaves valid JSON."""
+
+    def __init__(self, job_dir: str | Path) -> None:
+        self.dir = Path(job_dir)
+        self.dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.files = self.dir / "files"
+        self.progress_path = self.dir / "progress.json"
+        self.state: dict[str, Any] = {
+            "job": self.dir.name,
+            "status": "starting",
+            "pid": os.getpid(),
+            "started_at": datetime.now(timezone.utc),
+            "messages": 0,
+            "files": 0,
+            "bytes": 0,
+            "files_skipped": 0,
+            "file_errors": 0,
+            "last_message_date": None,
+        }
+        self._out: Any = None
+        self._count = 0
+        self._last_save = 0.0
+
+    def save(self, force: bool = False, **changes: Any) -> None:
+        """Persist progress.json atomically, throttled unless force=True."""
+        self.state.update(changes)
+        now = time.monotonic()
+        if not force and now - self._last_save < 2:
+            return
+        self._last_save = now
+        self.state["updated_at"] = datetime.now(timezone.utc)
+        tmp = self.progress_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.state, ensure_ascii=False, default=str, indent=2))
+        os.replace(tmp, self.progress_path)
+
+    def open(self, header: dict[str, Any]) -> None:
+        """Open result.json and write the header and opening messages array."""
+        self._out = (self.dir / "result.json").open("w", encoding="utf-8")
+        self._out.write("{\n")
+        for key, value in header.items():
+            self._out.write(f'"{key}": {json.dumps(value, ensure_ascii=False, default=str)},\n')
+        self._out.write('"messages": [\n')
+
+    def add(self, record: dict[str, Any]) -> None:
+        """Append one message record to result.json."""
+        self._out.write((",\n" if self._count else "") + json.dumps(record, ensure_ascii=False, default=str))
+        self._count += 1
+
+    def close(self, summary: dict[str, Any]) -> None:
+        """Close the messages array and write the summary object."""
+        if self._out:
+            self._out.write('\n],\n"summary": ' + json.dumps(summary, ensure_ascii=False, default=str) + "\n}\n")
+            self._out.close()
+            self._out = None
+
+
+def archive_export(job: ExportJob, keep_files: bool) -> Path:
+    """Package result.json and downloaded files into export.zip."""
+    archive = job.dir / "export.zip"
+    partial = job.dir / "export.zip.partial"
+    with zipfile.ZipFile(partial, "w", allowZip64=True) as z:
+        z.write(job.dir / "result.json", "result.json", compress_type=zipfile.ZIP_DEFLATED)
+        if job.files.exists():
+            for path in sorted(job.files.rglob("*")):
+                if path.is_file():
+                    z.write(path, str(path.relative_to(job.dir)), compress_type=zipfile.ZIP_STORED)
+    os.replace(partial, archive)
+    if not keep_files and job.files.exists():
+        shutil.rmtree(job.files)
+    return archive
+
+
+def _format_error(exc: Exception) -> str:
+    wait_seconds = flood_wait_seconds(exc)
+    if wait_seconds is not None:
+        return f"FloodWaitError: retry after {wait_seconds} s"
+    if isinstance(exc, UserError):
+        return str(exc)
+    return type(exc).__name__
+
+
+class ExportService:
+    """Orchestrates streaming chat export, media downloads, and archiving."""
+
+    def __init__(self, messages: Any, files: Any, job: ExportJob) -> None:
+        self.messages = messages
+        self.files = files
+        self.job = job
+        self.cancelled = False
+
+    def cancel(self) -> None:
+        """Request graceful cancellation after the current message."""
+        self.cancelled = True
+
+    async def _export_file(self, m: Any, kind: str, args: Any) -> dict[str, Any]:
+        f = m.file
+        if args.max_file_mb and f.size and f.size > args.max_file_mb * 1024 * 1024:
+            self.job.state["files_skipped"] += 1
+            return {"skipped": "too_large"}
+        folder = self.job.files / kind
+        folder.mkdir(parents=True, exist_ok=True)
+        ext = f.ext if f.ext and re.fullmatch(r"\.[a-zA-Z0-9]{1,12}", f.ext) else ""
+        name = f"{m.id}_" + safe_name(f.name, f"{kind}{ext}")
+        if ext and not Path(name).suffix:
+            name += ext
+        target = folder / name
+        partial = target.with_name(target.name + ".partial")
+        try:
+            result = await self.files.download_media(m, file=str(partial))
+        except Exception as exc:
+            if flood_wait_seconds(exc) is not None:
+                raise
+            partial.unlink(missing_ok=True)
+            self.job.state["file_errors"] += 1
+            return {"error": type(exc).__name__}
+        if not result:
+            self.job.state["file_errors"] += 1
+            return {"error": "no_file"}
+        os.replace(result, target)
+        size = target.stat().st_size
+        self.job.state["files"] += 1
+        self.job.state["bytes"] += size
+        return {"path": str(target.relative_to(self.job.dir)), "size": size}
+
+    async def _export_rich_file(
+        self, m: Any, index: int, kind: str, media: Any, args: Any
+    ) -> dict[str, Any]:
+        size = getattr(media, "size", None)
+        if args.max_file_mb and size and size > args.max_file_mb * 1024 * 1024:
+            self.job.state["files_skipped"] += 1
+            return {"kind": kind, "skipped": "too_large"}
+        folder = self.job.files / kind
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / f"{m.id}_rich{index}{media_ext(kind, media)}"
+        partial = target.with_name(target.name + ".partial")
+        try:
+            result = await self.files.download_media(media, file=str(partial))
+        except Exception as exc:
+            if flood_wait_seconds(exc) is not None:
+                raise
+            partial.unlink(missing_ok=True)
+            self.job.state["file_errors"] += 1
+            return {"kind": kind, "error": type(exc).__name__}
+        if not result:
+            self.job.state["file_errors"] += 1
+            return {"kind": kind, "error": "no_file"}
+        os.replace(result, target)
+        actual_size = target.stat().st_size
+        self.job.state["files"] += 1
+        self.job.state["bytes"] += actual_size
+        return {"kind": kind, "path": str(target.relative_to(self.job.dir)), "size": actual_size}
+
+    async def run(self, args: Any) -> dict[str, Any]:
+        """Run the export job and return the final job state."""
+        kinds = args.media
+        log.info(
+            "export started media=%s transcribe=%s",
+            ",".join(sorted(kinds)) or "none",
+            bool(args.transcribe),
+        )
+        status, error = "running", None
+        try:
+            peer, message_id, topic = await self.messages.resolve(args.target)
+            if message_id and not topic:
+                raise UserError("Export takes a chat, not a message link")
+            entity = await self.messages.get_entity(peer)
+            chat = chat_record(entity)
+            filters = {
+                "after": args.after,
+                "before": args.before,
+                "media": sorted(kinds),
+                "max_file_mb": args.max_file_mb,
+                "topic_id": topic,
+            }
+            self.job.open(
+                {
+                    "format": EXPORT_FORMAT,
+                    "chat": chat,
+                    "exported_at": datetime.now(timezone.utc),
+                    "filters": filters,
+                }
+            )
+            self.job.save(force=True, status="running", chat=chat, filters=filters)
+            kwargs: dict[str, Any] = {"reverse": True}
+            if args.after:
+                kwargs["offset_date"] = args.after
+            if topic:
+                kwargs["reply_to"] = topic
+            async for m in self.messages.iter_messages(peer, **kwargs):
+                if self.cancelled:
+                    status = "cancelled"
+                    break
+                if args.before and m.date >= args.before:
+                    break
+                await self.messages.complete_rich(peer, m)
+                kind = media_kind(m)
+                record = export_record(m, kind)
+                if kind in kinds and m.file:
+                    record["file"].update(await self._export_file(m, kind, args))
+                rich_files = [(k, x) for k, x in rich_media(m) if k in kinds]
+                if rich_files:
+                    record["rich_files"] = [
+                        await self._export_rich_file(m, i, k, x, args)
+                        for i, (k, x) in enumerate(rich_files, 1)
+                    ]
+                if (
+                    args.transcribe
+                    and kind in ("voice", "video_note")
+                    and not self.job.state.get("transcription_stopped")
+                ):
+                    try:
+                        t = await self.messages.transcribe(peer, m.id, wait=60)
+                        record["transcription"] = t["text"] if not t["pending"] else None
+                        self.job.state["transcribed"] = self.job.state.get("transcribed", 0) + (
+                            0 if t["pending"] else 1
+                        )
+                        if t["trial_remains"] == 0:
+                            self.job.state["transcription_stopped"] = "free weekly quota used up"
+                    except UserError as exc:
+                        record["transcription_error"] = str(exc)
+                        if str(exc).startswith("PREMIUM_ACCOUNT_REQUIRED"):
+                            self.job.state["transcription_stopped"] = str(exc)
+                self.job.add(record)
+                self.job.state["messages"] += 1
+                self.job.state["last_message_date"] = m.date
+                self.job.save()
+            else:
+                status = "done"
+            if status == "running":
+                status = "done"
+        except Exception as exc:
+            status, error = "failed", _format_error(exc)
+
+        summary: dict[str, Any] = {
+            k: self.job.state[k]
+            for k in ("messages", "files", "bytes", "files_skipped", "file_errors")
+        }
+        if args.transcribe:
+            summary.update(
+                transcribed=self.job.state.get("transcribed", 0),
+                transcription_stopped=self.job.state.get("transcription_stopped"),
+            )
+        summary.update(status=status, error=error, complete=status == "done")
+        self.job.close(summary)
+
+        archive = None
+        if status == "done" and args.archive:
+            self.job.save(force=True, status="archiving")
+            try:
+                archive = archive_export(self.job, args.keep_files)
+            except OSError as exc:
+                status, error = "failed", f"archive: {type(exc).__name__}"
+
+        result = self.job.dir / "result.json"
+        self.job.save(
+            force=True,
+            status=status,
+            error=error,
+            finished_at=datetime.now(timezone.utc),
+            result=str(result.relative_to(self.job.dir)) if result.exists() else None,
+            archive=str(archive.relative_to(self.job.dir)) if archive else None,
+            files_dir="files" if self.job.files.exists() else None,
+        )
+        if status == "cancelled":
+            log.warning("export cancelled")
+        elif status == "failed":
+            log.warning("export failed error=%s", error)
+        log.info(
+            "export finished status=%s messages=%d files=%d",
+            status,
+            self.job.state["messages"],
+            self.job.state["files"],
+        )
+        return self.job.state
+
+    def fail(self, exc: Exception) -> dict[str, Any]:
+        """Record a failed export before or without running the message loop."""
+        error = _format_error(exc)
+        result = self.job.dir / "result.json"
+        self.job.save(
+            force=True,
+            status="failed",
+            error=error,
+            finished_at=datetime.now(timezone.utc),
+            result=str(result.relative_to(self.job.dir)) if result.exists() else None,
+            archive=None,
+            files_dir="files" if self.job.files.exists() else None,
+        )
+        log.warning("export failed error=%s", error)
+        return self.job.state

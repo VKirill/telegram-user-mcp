@@ -16,7 +16,7 @@ PY          := $(abspath $(VENV))/bin/python
 TOKEN_FILE  ?= private/mcp-token
 TG_MCP_HOST ?= 127.0.0.1
 TG_MCP_PORT ?= 12020
-PY_SOURCES  := tg_mcp.py tg_mcp_http.py tg_triggers.py client tests
+PY_SOURCES  := tg_mcp.py tg_mcp_http.py tg_triggers.py client src tests
 
 # --- Git ---
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
@@ -65,15 +65,8 @@ health: ## Check a running HTTP server
 ##@ Testing
 
 .PHONY: test
-test: test-server test-client ## Run all unit tests (server and client)
-
-.PHONY: test-server
-test-server: ## Run server and HTTP tests
-	$(PY) -m unittest discover -s tests -v
-
-.PHONY: test-client
-test-client: ## Run client tests
-	cd client && $(PY) -m unittest discover -s tests -v
+test: ## Run all unit tests
+	$(PY) -m unittest discover -s tests -t . -v
 
 ##@ Code Quality
 

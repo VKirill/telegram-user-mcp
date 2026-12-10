@@ -84,6 +84,10 @@ codex mcp add telegram -- ~/telegram-user-mcp/venv/bin/python ~/telegram-user-mc
 
 In this mode files are exchanged by path: to send a file the agent copies it into `outbox/`, and downloads and exports return local paths (`downloaded_to`, `archive_path`, `result_path`) instead of `download_url` links. The tool descriptions and instructions switch to this automatically.
 
+## Update
+
+After `git pull`, you do not need to reinstall dependencies. If you keep per-account copies of the client launcher, recopy `client/tg.py` into `accounts/<name>/tg.py`. A standalone copy of the launcher outside the repository clone is no longer supported.
+
 ## Uninstall
 
 1. End the session: Telegram → Settings → Devices → `telegram-user-mcp`.
