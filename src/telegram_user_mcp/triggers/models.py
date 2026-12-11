@@ -6,6 +6,7 @@ import math
 import re
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 VALID_EVENTS: frozenset[str] = frozenset(
@@ -27,11 +28,56 @@ VALID_EXPORT_MEDIA_KINDS: frozenset[str] = frozenset(
     {"photo", "video", "gif", "video_note", "voice", "audio", "sticker", "document"}
 )
 _DAILY_AT_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+RULE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,149}$")
+MAX_PATTERN_LENGTH = 500
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_PROTECTED_WEBHOOK_HEADERS: frozenset[str] = frozenset(
+    {
+        "host",
+        "content-type",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "proxy-connection",
+        "keep-alive",
+        "te",
+        "trailer",
+        "upgrade",
+        "x-telegram-mcp-event",
+        "x-telegram-mcp-delivery",
+        "x-telegram-mcp-signature-256",
+    }
+)
+
+
+def _validate_rule_name(raw: Any, kind: str, *, path_component: bool = False) -> str:
+    if not isinstance(raw, str):
+        raise ValueError(f"{kind} name is required")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError(f"{kind} name contains invalid control characters")
+    name = raw.strip()
+    if not name:
+        raise ValueError(f"{kind} name is required")
+    if path_component and (".." in name or not RULE_NAME_RE.fullmatch(name)):
+        raise ValueError(
+            f"{kind} name {name!r} must match [A-Za-z0-9][A-Za-z0-9._-]{{0,149}} without '..'"
+        )
+    return name
+
+
+def _parse_bool(raw: Any, field_name: str, owner: str, *, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    if not isinstance(raw, bool):
+        raise ValueError(f"{owner}: {field_name} must be a boolean")
+    return raw
 
 
 def _compile_pattern(raw: Any, owner: str) -> re.Pattern[str]:
     if not isinstance(raw, str):
         raise ValueError(f"{owner}: pattern must be a string")
+    if len(raw) > MAX_PATTERN_LENGTH:
+        raise ValueError(f"{owner}: pattern exceeds maximum length ({MAX_PATTERN_LENGTH})")
     try:
         return re.compile(raw, re.IGNORECASE)
     except re.error as exc:
@@ -57,19 +103,55 @@ def _parse_positive_int(raw: Any, field_name: str, owner: str) -> int:
     return raw
 
 
+def _has_forbidden_header_chars(value: str) -> bool:
+    return any(not ch.isprintable() or ord(ch) > 255 for ch in value)
+
+
+def _validate_header_pairs(
+    pairs: Sequence[tuple[str, str]],
+    owner: str,
+) -> tuple[tuple[str, str], ...]:
+    validated: list[tuple[str, str]] = []
+    for key, val in pairs:
+        if not isinstance(key, str) or not _HEADER_NAME_RE.fullmatch(key):
+            raise ValueError(f"{owner}: invalid header name {key!r}")
+        if key.lower() in _PROTECTED_WEBHOOK_HEADERS:
+            raise ValueError(f"{owner}: header {key!r} is reserved and cannot be overridden")
+        if not isinstance(val, str) or _has_forbidden_header_chars(val):
+            raise ValueError(f"{owner}: header {key!r} must contain printable Latin-1 characters")
+        validated.append((key, val))
+    return tuple(validated)
+
+
 def _parse_headers(raw: Any, owner: str) -> tuple[tuple[str, str], ...]:
     if raw is None:
         return ()
     if isinstance(raw, Mapping):
-        return tuple((str(k), str(v)) for k, v in raw.items())
+        pairs = [(str(k), str(v)) for k, v in raw.items()]
+        return _validate_header_pairs(pairs, owner)
     if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
-        pairs: list[tuple[str, str]] = []
+        pairs = []
         for item in raw:
             if not isinstance(item, Sequence) or isinstance(item, (str, bytes)) or len(item) != 2:
                 raise ValueError(f"{owner}: headers entries must be [name, value] pairs")
             pairs.append((str(item[0]), str(item[1])))
-        return tuple(pairs)
+        return _validate_header_pairs(pairs, owner)
     raise ValueError(f"{owner}: headers must be a mapping or list of pairs")
+
+
+def redact_webhook_url(url: str) -> str:
+    """Expose only the HTTP origin; even short path segments can be credentials."""
+    try:
+        parsed = urlparse(url)
+        host, port = parsed.hostname, parsed.port
+    except ValueError:
+        return "[redacted]"
+    if parsed.scheme not in ("http", "https") or not host:
+        return "[redacted]"
+    authority = f"[{host}]" if ":" in host else host
+    if port is not None:
+        authority += f":{port}"
+    return f"{parsed.scheme}://{authority}"
 
 
 def _parse_media_filter(raw: Any, owner: str) -> str:
@@ -101,6 +183,7 @@ class WebhookTarget:
             raise ValueError(
                 f"webhook.payload_mode must be one of {sorted(VALID_PAYLOAD_MODES)}"
             )
+        _validate_header_pairs(self.headers, "webhook")
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> WebhookTarget:
@@ -120,14 +203,14 @@ class WebhookTarget:
             )
         headers = _parse_headers(data.get("headers"), "webhook")
         return cls(
-            url=url_raw.strip(),
+            url=url_raw,
             secret_env=secret_env,
             payload_mode=payload_mode,
             headers=headers,
         )
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize this target to a JSON-compatible dictionary."""
+        """Serialize this target to a lossless storage JSON dictionary."""
         out: dict[str, Any] = {
             "url": self.url,
             "payload_mode": self.payload_mode,
@@ -136,6 +219,18 @@ class WebhookTarget:
             out["secret_env"] = self.secret_env
         if self.headers:
             out["headers"] = {k: v for k, v in self.headers}
+        return out
+
+    def to_public_dict(self) -> dict[str, Any]:
+        """Serialize this target for MCP responses without leaking header values, secret_env names, or URL secrets."""
+        out: dict[str, Any] = {
+            "url": redact_webhook_url(self.url),
+            "payload_mode": self.payload_mode,
+        }
+        if self.secret_env is not None:
+            out["has_secret_env"] = True
+        if self.headers:
+            out["headers"] = {k: "[redacted]" for k, _ in self.headers}
         return out
 
 
@@ -182,15 +277,15 @@ class TriggerRule:
     cooldown_seconds: float = 0.0
     debounce_seconds: float = 0.0
 
+    def __post_init__(self) -> None:
+        _validate_rule_name(self.name, "trigger rule")
+
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> TriggerRule:
         """Build a TriggerRule from a parsed JSON rule dictionary."""
         if not isinstance(data, Mapping):
             raise ValueError("trigger rule must be a JSON object")
-        name_raw = data.get("name")
-        if not isinstance(name_raw, str) or not name_raw.strip():
-            raise ValueError("trigger rule name is required")
-        name = name_raw.strip()
+        name = _validate_rule_name(data.get("name"), "trigger rule")
         owner = f"rule {name}"
 
         argv_raw = data.get("argv")
@@ -227,8 +322,8 @@ class TriggerRule:
                 raise ValueError(f"{owner}: events must not be empty")
             events = tuple(normalized)
 
-        mentions_me = bool(data.get("mentions_me", False))
-        replies_to_me = bool(data.get("replies_to_me", False))
+        mentions_me = _parse_bool(data.get("mentions_me"), "mentions_me", owner, default=False)
+        replies_to_me = _parse_bool(data.get("replies_to_me"), "replies_to_me", owner, default=False)
         media_raw = data.get("media_types") or ()
         if not isinstance(media_raw, Sequence) or isinstance(media_raw, (str, bytes)):
             raise ValueError(f"{owner}: media_types must be a list of strings")
@@ -254,11 +349,11 @@ class TriggerRule:
             name=name,
             from_ids=frozenset(int(x) for x in (data.get("from_ids") or ())),
             chat_ids=frozenset(int(x) for x in (data.get("chat_ids") or ())),
-            private_only=bool(data.get("private_only", False)),
+            private_only=_parse_bool(data.get("private_only"), "private_only", owner, default=False),
             pattern=pattern,
             argv=argv,
-            on_start=bool(data.get("on_start", False)),
-            enabled=bool(data.get("enabled", True)),
+            on_start=_parse_bool(data.get("on_start"), "on_start", owner, default=False),
+            enabled=_parse_bool(data.get("enabled"), "enabled", owner, default=True),
             events=events,
             mentions_me=mentions_me,
             replies_to_me=replies_to_me,
@@ -293,6 +388,14 @@ class TriggerRule:
             out["argv"] = list(self.argv)
         if self.webhook is not None:
             out["webhook"] = self.webhook.to_dict()
+        return out
+
+    def to_public_dict(self) -> dict[str, Any]:
+        """Serialize this rule without exposing command arguments or webhook secrets."""
+        out = self.to_dict()
+        out["has_argv"] = bool(out.pop("argv", None))
+        if self.webhook is not None:
+            out["webhook"] = self.webhook.to_public_dict()
         return out
 
     def matches_event(
@@ -366,15 +469,15 @@ class ScheduledRule:
     argv: tuple[str, ...] = ()
     webhook: WebhookTarget | None = None
 
+    def __post_init__(self) -> None:
+        _validate_rule_name(self.name, "schedule", path_component=self.kind == "incremental_export")
+
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ScheduledRule:
         """Build a ScheduledRule from a parsed JSON schedule dictionary."""
         if not isinstance(data, Mapping):
             raise ValueError("schedule must be a JSON object")
-        name_raw = data.get("name")
-        if not isinstance(name_raw, str) or not name_raw.strip():
-            raise ValueError("schedule name is required")
-        name = name_raw.strip()
+        name = _validate_rule_name(data.get("name"), "schedule")
         owner = f"schedule {name}"
 
         kind = str(data.get("kind") or "").strip()
@@ -430,7 +533,7 @@ class ScheduledRule:
         return cls(
             name=name,
             kind=kind,
-            enabled=bool(data.get("enabled", True)),
+            enabled=_parse_bool(data.get("enabled"), "enabled", owner, default=True),
             chat_ids=chat_ids,
             folder=folder,
             pattern=pattern,
@@ -468,6 +571,14 @@ class ScheduledRule:
             out["argv"] = list(self.argv)
         if self.webhook is not None:
             out["webhook"] = self.webhook.to_dict()
+        return out
+
+    def to_public_dict(self) -> dict[str, Any]:
+        """Serialize this scheduled rule without exposing command arguments or webhook secrets."""
+        out = self.to_dict()
+        out["has_argv"] = bool(out.pop("argv", None))
+        if self.webhook is not None:
+            out["webhook"] = self.webhook.to_public_dict()
         return out
 
 

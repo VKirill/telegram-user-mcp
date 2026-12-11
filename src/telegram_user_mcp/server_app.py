@@ -10,7 +10,12 @@ from typing import Any
 from telegram_user_mcp.account.tools import tools as account_tools
 from telegram_user_mcp.export.tools import is_active_job, tools as export_tools
 from telegram_user_mcp.files.tools import tools as files_tools
-from telegram_user_mcp.infrastructure.client_process import ClientRunner, ToolContext, ToolSpec
+from telegram_user_mcp.infrastructure.client_process import (
+    ClientRunner,
+    ToolContext,
+    ToolSpec,
+    validate_tool_args,
+)
 from telegram_user_mcp.infrastructure.config import ServerConfig, server_config
 from telegram_user_mcp.infrastructure.logging import configure_logging, get_logger
 from telegram_user_mcp.infrastructure.mcp.http import load_token, serve_http
@@ -144,8 +149,9 @@ class ServerApp:
 
         _logger.debug("tool %s called", name)
         start = time.monotonic()
-        payload = args or {}
+        payload = {} if args is None else args
         try:
+            validate_tool_args(spec.input_schema, payload)
             if spec.handler is not None:
                 result = spec.handler(payload, self._ctx)
             else:
@@ -159,7 +165,7 @@ class ServerApp:
                     result = text
         except KeyError as exc:
             result = f"Missing required parameter: {exc}"
-        except ValueError as exc:
+        except (ValueError, TypeError) as exc:
             result = f"Error: {exc}"
         elapsed = time.monotonic() - start
         _logger.debug("tool %s done in %.2fs", name, elapsed)

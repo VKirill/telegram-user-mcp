@@ -6,7 +6,12 @@ import os
 from pathlib import Path
 from typing import Any, Callable
 
-from telegram_user_mcp.infrastructure.client_process import ToolContext, ToolSpec
+from telegram_user_mcp.infrastructure.client_process import (
+    ToolContext,
+    ToolSpec,
+    opt_bool,
+    opt_list,
+)
 from telegram_user_mcp.infrastructure.config import ServerConfig
 from telegram_user_mcp.infrastructure.errors import UserError
 from telegram_user_mcp.infrastructure.logging import get_logger
@@ -51,7 +56,7 @@ def _download_urls(text: str, ctx: ToolContext) -> str:
 def _download_argv(a: dict[str, Any], outbox_dir: Path) -> list[str]:
     return (
         ["download", a["target"], "--output", str(download_dir(outbox_dir))]
-        + (["--album"] if a.get("album") else [])
+        + (["--album"] if opt_bool(a, "album") else [])
         + (["--limit", str(a.get("limit", 20))])
         + (["--search", a["search"]] if a.get("search") else [])
     )
@@ -283,20 +288,20 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
                 "required": ["target"],
             },
             argv=lambda a: ["send", a["target"]]
-            + [x for f in (a.get("files") or []) for x in ("--file", f)]
+            + [x for f in opt_list(a, "files") for x in ("--file", f)]
             + (["--url", a["url"]] if a.get("url") else [])
             + (["--text", a["caption"]] if a.get("caption") else [])
             + (["--thumb", a["thumb"]] if a.get("thumb") else [])
-            + (["--as-document"] if a.get("as_document") else [])
-            + (["--voice"] if a.get("voice") else [])
-            + (["--video-note"] if a.get("video_note") else [])
+            + (["--as-document"] if opt_bool(a, "as_document") else [])
+            + (["--voice"] if opt_bool(a, "voice") else [])
+            + (["--video-note"] if opt_bool(a, "video_note") else [])
             + (["--reply-to", str(a["reply_to"])] if a.get("reply_to") is not None else [])
-            + (["--silent"] if a.get("silent") else [])
-            + (["--delete-after"] if a.get("delete_after") else [])
+            + (["--silent"] if opt_bool(a, "silent") else [])
+            + (["--delete-after"] if opt_bool(a, "delete_after") else [])
             + (["--at", a["at"]] if a.get("at") else [])
             + (["--repeat", a["repeat"]] if a.get("repeat") else [])
-            + (["--protect"] if a.get("protect") else [])
-            + (["--execute"] if a.get("execute") else []),
+            + (["--protect"] if opt_bool(a, "protect") else [])
+            + (["--execute"] if opt_bool(a, "execute") else []),
             timeout=1500,
         ),
     ]

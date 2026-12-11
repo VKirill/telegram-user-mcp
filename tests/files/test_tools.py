@@ -210,7 +210,7 @@ class FilesToolsTests(unittest.TestCase):
         delivery_line = json.loads(lines[-1])
         self.assertTrue(delivery_line["webhook_delivery"]["ok"])
         self.assertEqual(delivery_line["webhook_delivery"]["event"], "download.completed")
-        self.assertEqual(delivery_line["webhook_delivery"]["target_path"], "/dl")
+        self.assertNotIn("target_path", delivery_line["webhook_delivery"])
 
         headers = captured["headers"]
         assert isinstance(headers, dict)

@@ -114,6 +114,18 @@ class ExportToolsTests(unittest.TestCase):
         state = json.loads(by_name["telegram_export_status"].handler({"job": job}, self.ctx))
         self.assertEqual(state["status"], "interrupted")
 
+    def test_old_job_status_omits_private_delivery_path(self) -> None:
+        by_name = self._fake(FAKE_OK)
+        job = "20260101-000000-abcdef"
+        directory = self.ctx.config.outbox_dir / "exports" / job
+        directory.mkdir(parents=True)
+        (directory / "progress.json").write_text(json.dumps({
+            "status": "done", "webhook_delivery": {"ok": True, "target_path": "/x/key"},
+        }))
+        status = json.loads(by_name["telegram_export_status"].handler({"job": job}, self.ctx))
+        self.assertTrue(status["webhook_delivery"]["ok"])
+        self.assertNotIn("/x/key", json.dumps(status))
+
     # ported from tests/test_export_jobs.py::ExportJobs.test_bad_job_ids
     def test_bad_job_ids(self) -> None:
         by_name = self._fake(FAKE_OK)

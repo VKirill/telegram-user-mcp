@@ -9,6 +9,8 @@ import stat
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,7 @@ from telegram_user_mcp.infrastructure.webhooks import (
     read_delivery_history,
     sign_payload,
 )
+from telegram_user_mcp.server_app import ServerApp
 from telegram_user_mcp.triggers.models import RulesDocument
 from telegram_user_mcp.triggers.tools import (
     InboundHookDispatcher,
@@ -260,6 +263,342 @@ class TriggerToolsTests(unittest.TestCase):
             self.assertEqual(after["rules"], [])
             self.assertEqual(len(after["schedules"]), 1)
 
+    def test_mcp_crud_rejects_argv_and_on_start_and_protects_owner_argv_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctx = _make_ctx(root, allow_hosts=("hooks.example.com",))
+            specs = _tool_map(ctx)
+
+            # Schema must not advertise argv or on_start to MCP clients
+            create_props = specs["telegram_webhook_create"].input_schema["properties"]
+            self.assertNotIn("argv", create_props)
+            self.assertNotIn("on_start", create_props)
+
+            # Create rule/schedule attempts supplying argv or on_start must fail (dry-run & execute)
+            bad_create_payloads: list[dict[str, Any]] = [
+                {"name": "pwn-rule", "pattern": ".*", "argv": ["sh", "-c", "id"], "execute": True},
+                {"name": "pwn-dry", "pattern": ".*", "argv": ["sh", "-c", "id"], "execute": False},
+                {
+                    "name": "pwn-hybrid",
+                    "pattern": ".*",
+                    "argv": ["id"],
+                    "webhook": {"url": "https://hooks.example.com/a"},
+                    "execute": True,
+                },
+                {
+                    "rule": {"name": "pwn-nested", "pattern": ".*", "argv": ["id"]},
+                    "execute": True,
+                },
+                {
+                    "name": "pwn-start",
+                    "pattern": ".*",
+                    "on_start": True,
+                    "webhook": {"url": "https://hooks.example.com/a"},
+                    "execute": True,
+                },
+                {
+                    "rule": {
+                        "name": "pwn-start-nested",
+                        "pattern": ".*",
+                        "on_start": True,
+                        "webhook": {"url": "https://hooks.example.com/a"},
+                    },
+                    "execute": True,
+                },
+                {
+                    "kind": "schedule",
+                    "name": "pwn-sched",
+                    "schedule_kind": "daily_digest",
+                    "interval_minutes": 1,
+                    "argv": ["sh", "-c", "id"],
+                    "execute": True,
+                },
+                {
+                    "kind": "schedule",
+                    "schedule": {
+                        "name": "pwn-sched-nested",
+                        "kind": "daily_digest",
+                        "interval_minutes": 1,
+                        "argv": ["id"],
+                    },
+                    "execute": True,
+                },
+            ]
+            for payload in bad_create_payloads:
+                with self.assertLogs("telegram_user_mcp.triggers.tools", level=logging.WARNING) as logs:
+                    with self.assertRaises(ValueError, msg=f"expected rejection for {payload}"):
+                        specs["telegram_webhook_create"].handler(payload, ctx)
+                joined = "\n".join(logs.output)
+                self.assertIn("rejected disallowed_field=", joined)
+                self.assertNotIn("sh", joined.split("disallowed_field=")[-1])
+
+            # Creating without webhook fails cleanly
+            with self.assertRaises(ValueError):
+                specs["telegram_webhook_create"].handler(
+                    {"name": "no-wh", "pattern": "urgent", "execute": True},
+                    ctx,
+                )
+            self.assertFalse(ctx.config.rules_file.exists())
+
+            # Seed one normal MCP webhook rule + owner-configured argv/on_start entries on disk
+            ctx.config.rules_file.parent.mkdir(parents=True, exist_ok=True)
+            seed = {
+                "rules": [
+                    {
+                        "name": "normal-wh",
+                        "pattern": "urgent",
+                        "webhook": {"url": "https://hooks.example.com/ok"},
+                    },
+                    {
+                        "name": "owner-cmd",
+                        "from_ids": [111],
+                        "private_only": True,
+                        "pattern": "^deploy$",
+                        "argv": ["/usr/local/bin/deploy.sh"],
+                    },
+                    {
+                        "name": "owner-startup",
+                        "enabled": False,
+                        "on_start": True,
+                        "pattern": "^boot$",
+                        "webhook": {"url": "https://hooks.example.com/boot"},
+                    },
+                ],
+                "schedules": [
+                    {
+                        "name": "owner-sched-cmd",
+                        "kind": "daily_digest",
+                        "daily_at": "03:00",
+                        "argv": ["/usr/local/bin/digest.sh"],
+                    }
+                ],
+            }
+            seed_text = json.dumps(seed, indent=2) + "\n"
+            ctx.config.rules_file.write_text(seed_text, encoding="utf-8")
+
+            public = json.loads(specs["telegram_webhook_list"].handler({}, ctx))
+            for item in (public["rules"][1], public["schedules"][0]):
+                self.assertNotIn("argv", item)
+                self.assertTrue(item["has_argv"])
+            self.assertNotIn("/usr/local/bin/", json.dumps(public))
+
+            # Update attempts injecting argv/on_start or mutating owner-configured argv/on_start entries
+            bad_update_payloads: list[dict[str, Any]] = [
+                {"name": "normal-wh", "argv": ["sh", "-c", "id"], "execute": True},
+                {"name": "normal-wh", "updates": {"argv": ["sh", "-c", "id"]}, "execute": True},
+                {"name": "normal-wh", "on_start": True, "execute": True},
+                {"name": "normal-wh", "updates": {"on_start": True}, "execute": True},
+                {
+                    "name": "owner-cmd",
+                    "updates": {"from_ids": [], "private_only": False, "pattern": ".*"},
+                    "execute": True,
+                },
+                {"name": "owner-startup", "enabled": True, "execute": True},
+                {
+                    "name": "owner-sched-cmd",
+                    "kind": "schedule",
+                    "updates": {"interval_minutes": 1},
+                    "execute": True,
+                },
+                {
+                    "name": "normal-wh",
+                    "updates": {"webhook": None},
+                    "execute": True,
+                },
+            ]
+            for payload in bad_update_payloads:
+                with self.assertLogs("telegram_user_mcp.triggers.tools", level=logging.WARNING) as logs:
+                    with self.assertRaises(ValueError, msg=f"expected rejection for {payload}"):
+                        specs["telegram_webhook_update"].handler(payload, ctx)
+                self.assertIn("rejected", "\n".join(logs.output))
+
+            # Delete must ALSO refuse owner-managed argv/on_start rules and schedules (dry-run & execute)
+            for del_payload in (
+                {"name": "owner-cmd", "execute": False},
+                {"name": "owner-cmd", "execute": True},
+                {"name": "owner-startup", "execute": False},
+                {"name": "owner-startup", "execute": True},
+                {"name": "owner-sched-cmd", "kind": "schedule", "execute": False},
+                {"name": "owner-sched-cmd", "kind": "schedule", "execute": True},
+            ):
+                with self.assertLogs("telegram_user_mcp.triggers.tools", level=logging.WARNING) as logs:
+                    with self.assertRaises(ValueError, msg=f"expected delete rejection for {del_payload}"):
+                        specs["telegram_webhook_delete"].handler(del_payload, ctx)
+                self.assertIn("rejected owner_managed", "\n".join(logs.output))
+
+            # Rules file must remain unchanged
+            self.assertEqual(ctx.config.rules_file.read_text(encoding="utf-8"), seed_text)
+
+    def test_secret_redaction_secret_env_restriction_strict_bools_and_concurrency(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctx = _make_ctx(root, allow_hosts=("hooks.example.com",))
+            specs = _tool_map(ctx)
+
+            # Seed an owner-managed rule with Authorization header, query secret, and custom secret_env
+            ctx.config.rules_file.parent.mkdir(parents=True, exist_ok=True)
+            owner_seed = {
+                "rules": [
+                    {
+                        "name": "owner-secret-rule",
+                        "pattern": "billing",
+                        "webhook": {
+                            "url": "https://hooks.example.com/webhooks/123/PATH_TOKEN_SECRET?token=QUERY_SECRET_VALUE",
+                            "secret_env": "TG_API_HASH",
+                            "headers": {"Authorization": "Bearer OWNER_AUTH_SECRET"},
+                        },
+                    }
+                ],
+                "schedules": [],
+            }
+            ctx.config.rules_file.write_text(json.dumps(owner_seed, indent=2) + "\n", encoding="utf-8")
+
+            # 1. List must redact header values, URL secrets, and secret_env name
+            listed_raw = specs["telegram_webhook_list"].handler({}, ctx)
+            for leaked in ("OWNER_AUTH_SECRET", "QUERY_SECRET_VALUE", "PATH_TOKEN_SECRET", "TG_API_HASH"):
+                self.assertNotIn(leaked, listed_raw)
+            listed = json.loads(listed_raw)
+            wh_pub = listed["rules"][0]["webhook"]
+            self.assertEqual(wh_pub["headers"], {"Authorization": "[redacted]"})
+            self.assertEqual(wh_pub["url"], "https://hooks.example.com")
+            self.assertTrue(wh_pub["has_secret_env"])
+            self.assertNotIn("secret_env", wh_pub)
+
+            # 2. Owner-managed custom secret_env rule cannot be updated, deleted, or test-delivered via MCP
+            for fn_name, payload in (
+                ("telegram_webhook_update", {"name": "owner-secret-rule", "enabled": False, "execute": True}),
+                ("telegram_webhook_delete", {"name": "owner-secret-rule", "execute": True}),
+                (
+                    "telegram_webhook_test",
+                    {"rule": "owner-secret-rule", "text": "billing", "deliver": True, "execute": True},
+                ),
+            ):
+                with self.assertRaises(ValueError, msg=f"{fn_name} should reject custom secret_env"):
+                    specs[fn_name].handler(payload, ctx)
+
+            # 3. MCP create/update rejects arbitrary secret_env and allows TG_WEBHOOK_SECRET*
+            for bad_env in ("TG_MCP_TOKEN", "TG_API_HASH", "TG_WEBHOOK_SECRET_FILE", "MY_CUSTOM_SECRET"):
+                with self.assertRaises(ValueError):
+                    specs["telegram_webhook_create"].handler(
+                        {
+                            "name": "oracle-try",
+                            "pattern": "x",
+                            "webhook": {
+                                "url": "https://hooks.example.com/hook",
+                                "secret_env": bad_env,
+                            },
+                            "execute": True,
+                        },
+                        ctx,
+                    )
+
+            # Allowed TG_WEBHOOK_SECRET_CUSTOM succeeds, redacts preview/response, keeps full data on disk
+            dry_create = specs["telegram_webhook_create"].handler(
+                {
+                    "name": "safe-wh",
+                    "pattern": "invoice",
+                    "webhook": {
+                        "url": "https://hooks.example.com/alerts?token=CREATE_QUERY_SECRET",
+                        "secret_env": "TG_WEBHOOK_SECRET_BILLING",
+                        "headers": {"Authorization": "Bearer CREATE_HEADER_SECRET"},
+                    },
+                    "execute": False,
+                },
+                ctx,
+            )
+            self.assertNotIn("CREATE_QUERY_SECRET", dry_create)
+            self.assertNotIn("CREATE_HEADER_SECRET", dry_create)
+            self.assertNotIn("TG_WEBHOOK_SECRET_BILLING", dry_create)
+
+            ctx.config.rules_file.chmod(0o644)
+            created_raw = specs["telegram_webhook_create"].handler(
+                {
+                    "name": "safe-wh",
+                    "pattern": "invoice",
+                    "webhook": {
+                        "url": "https://hooks.example.com/alerts?token=CREATE_QUERY_SECRET",
+                        "secret_env": "TG_WEBHOOK_SECRET_BILLING",
+                        "headers": {"Authorization": "Bearer CREATE_HEADER_SECRET"},
+                    },
+                    "execute": True,
+                },
+                ctx,
+            )
+            self.assertNotIn("CREATE_QUERY_SECRET", created_raw)
+            self.assertNotIn("CREATE_HEADER_SECRET", created_raw)
+            # Storage file retains lossless values for tg_triggers.py
+            stored = json.loads(ctx.config.rules_file.read_text(encoding="utf-8"))
+            self.assertEqual(stat.S_IMODE(ctx.config.rules_file.stat().st_mode), 0o600)
+            stored_safe = next(r for r in stored["rules"] if r["name"] == "safe-wh")
+            self.assertEqual(stored_safe["webhook"]["secret_env"], "TG_WEBHOOK_SECRET_BILLING")
+            self.assertEqual(stored_safe["webhook"]["headers"]["Authorization"], "Bearer CREATE_HEADER_SECRET")
+
+            # Preview in delete and test also redacts secrets
+            del_preview = specs["telegram_webhook_delete"].handler({"name": "safe-wh", "execute": False}, ctx)
+            self.assertNotIn("CREATE_QUERY_SECRET", del_preview)
+            self.assertNotIn("CREATE_HEADER_SECRET", del_preview)
+            test_preview = specs["telegram_webhook_test"].handler(
+                {"rule": "safe-wh", "text": "invoice", "deliver": True, "execute": False},
+                ctx,
+            )
+            self.assertNotIn("CREATE_QUERY_SECRET", test_preview)
+
+            # 4. String "false" for execute/deliver is rejected instead of executing!
+            app = ServerApp(ctx.config, runner=ctx.runner)
+            err_del = app.call_tool("telegram_webhook_delete", {"name": "safe-wh", "execute": "false"})
+            self.assertTrue(err_del is not None and err_del.startswith("Error:"))
+            with self.assertRaises(ValueError):
+                specs["telegram_webhook_delete"].handler({"name": "safe-wh", "execute": "false"}, ctx)
+            with self.assertRaises(ValueError):
+                specs["telegram_webhook_create"].handler(
+                    {
+                        "name": "str-bool",
+                        "pattern": "x",
+                        "webhook": {"url": "https://hooks.example.com/x"},
+                        "execute": "false",
+                    },
+                    ctx,
+                )
+            with self.assertRaises(ValueError):
+                specs["telegram_webhook_test"].handler(
+                    {"rule": "safe-wh", "text": "invoice", "deliver": "false"},
+                    ctx,
+                )
+            # safe-wh must still exist on disk
+            reloaded = RulesDocument.from_raw(json.loads(ctx.config.rules_file.read_text(encoding="utf-8")))
+            self.assertIn("safe-wh", [r.name for r in reloaded.rules])
+
+            # 5. Concurrent creates under lock must not lose any updates
+            errors: list[Exception] = []
+            barrier = threading.Barrier(8)
+
+            def worker(idx: int) -> None:
+                try:
+                    barrier.wait()
+                    specs["telegram_webhook_create"].handler(
+                        {
+                            "name": f"concurrent-rule-{idx}",
+                            "pattern": f"kw-{idx}",
+                            "webhook": {"url": f"https://hooks.example.com/r{idx}"},
+                            "execute": True,
+                        },
+                        ctx,
+                    )
+                except Exception as exc:  # pragma: no cover - test failure collector
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+            self.assertEqual(errors, [])
+            final_doc = RulesDocument.from_raw(json.loads(ctx.config.rules_file.read_text(encoding="utf-8")))
+            final_names = {r.name for r in final_doc.rules}
+            for i in range(8):
+                self.assertIn(f"concurrent-rule-{i}", final_names)
+
     def test_webhook_test_offline_and_real_delivery_and_history(self) -> None:
         received: list[tuple[dict[str, str], dict[str, Any]]] = []
 
@@ -316,6 +655,7 @@ class TriggerToolsTests(unittest.TestCase):
                         ctx,
                     )
                 )
+                self.assertEqual(preview["delivery"]["url"], f"http://127.0.0.1:{port}")
                 self.assertTrue(preview["delivery"]["dry_run"])
                 self.assertEqual(received, [])
 
@@ -332,6 +672,7 @@ class TriggerToolsTests(unittest.TestCase):
                         ctx,
                     )
                 )
+                self.assertNotIn("/wh", json.dumps(live))
                 self.assertTrue(live["delivery"]["ok"])
                 self.assertEqual(live["delivery"]["status_code"], 200)
                 self.assertIn("delivery_id", live["delivery"])
@@ -370,6 +711,50 @@ class TriggerToolsTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_concurrent_hook_requests_use_rotated_configuration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = _make_ctx(Path(tmp))
+            path = ctx.config.inbound_hooks_file
+            path.parent.mkdir(parents=True)
+            hook = {"name": "saved", "action": "notify_saved", "secret_env": "TEST_OLD"}
+            path.write_text(json.dumps([hook]))
+            action = mock.Mock(return_value="sent")
+            dispatch = InboundHookDispatcher(ctx, action)
+            old_headers = {"X-Hook-Secret": "old"}
+            with mock.patch.dict(os.environ, {"TEST_OLD": "old", "TEST_ROTATED": "new"}):
+                self.assertEqual(dispatch("saved", old_headers, b"{}")[0], 200)
+                action.reset_mock()
+                path.write_text(json.dumps([dict(hook, secret_env="TEST_ROTATED")]))
+                reading, release, checking = threading.Event(), threading.Event(), threading.Event()
+                from telegram_user_mcp.triggers.tools import _load_inbound_hooks
+
+                def paused_load(path):
+                    reading.set()
+                    if not release.wait(3):
+                        raise AssertionError("reload not released")
+                    return _load_inbound_hooks(path)
+
+                def second_request():
+                    checking.set()
+                    return dispatch("saved", old_headers, b"{}")
+
+                with (
+                    mock.patch("telegram_user_mcp.triggers.tools._load_inbound_hooks", paused_load),
+                    ThreadPoolExecutor(max_workers=2) as pool,
+                ):
+                    fresh = pool.submit(dispatch, "saved", {"X-Hook-Secret": "new"}, b"{}")
+                    try:
+                        self.assertTrue(reading.wait(2))
+                        stale = pool.submit(second_request)
+                        self.assertTrue(checking.wait(2))
+                        with self.assertRaises(TimeoutError):
+                            stale.result(timeout=0.1)
+                    finally:
+                        release.set()
+                    self.assertEqual(fresh.result(timeout=2)[0], 200)
+                    self.assertEqual(stale.result(timeout=2)[0], 401)
+                action.assert_called_once()
 
     def test_inbound_hook_dispatcher_auth_actions_pinning_and_logging(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

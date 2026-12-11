@@ -1,18 +1,31 @@
 """MCP webhook CRUD/test tools and inbound HTTP hook dispatcher."""
 from __future__ import annotations
 
+import contextlib
 import hmac
 import json
 import os
-import stat
+import re
 import string
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
-from telegram_user_mcp.infrastructure.client_process import ToolContext, ToolSpec
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None  # type: ignore[assignment]
+
+from telegram_user_mcp.infrastructure.client_process import (
+    ToolContext,
+    ToolSpec,
+    opt_bool,
+    opt_list,
+)
 from telegram_user_mcp.infrastructure.errors import UserError
+from telegram_user_mcp.infrastructure.file_version import FileVersion, file_version, read_versioned_text
 from telegram_user_mcp.infrastructure.logging import get_logger
 from telegram_user_mcp.infrastructure.outbox import NAME_RE
 from telegram_user_mcp.infrastructure.webhooks import (
@@ -31,6 +44,7 @@ from .models import (
     TriggerEvent,
     TriggerRule,
     parse_rules_document,
+    redact_webhook_url,
 )
 
 _logger = get_logger(__name__)
@@ -42,6 +56,11 @@ MAX_INBOUND_MESSAGE_CHARS = 4000
 
 _CREATE_WRAPPER_KEYS = frozenset({"kind", "execute", "rule", "schedule"})
 _UPDATE_WRAPPER_KEYS = frozenset({"name", "kind", "execute", "updates"})
+_DISALLOWED_MCP_FIELDS: tuple[str, ...] = ("argv", "on_start")
+_MCP_SECRET_ENV_RE = re.compile(r"^TG_WEBHOOK_SECRET(?:_[A-Z0-9][A-Z0-9_]{0,63})?$")
+
+_RULES_LOCKS_GUARD = threading.Lock()
+_RULES_THREAD_LOCKS: dict[Path, threading.Lock] = {}
 
 
 @dataclass(frozen=True)
@@ -170,11 +189,9 @@ def _parse_inbound_hooks(raw: Any) -> dict[str, InboundHook]:
     raise ValueError("inbound hooks config must be a JSON object or array")
 
 
-def _load_inbound_hooks(path: Path | None) -> dict[str, InboundHook]:
-    if path is None or not path.exists():
-        return {}
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    return _parse_inbound_hooks(raw)
+def _load_inbound_hooks(path: Path) -> tuple[dict[str, InboundHook], FileVersion]:
+    text, version = read_versioned_text(path)
+    return _parse_inbound_hooks(json.loads(text)), version
 
 
 def summarize_hooks(path: str | Path | None) -> list[dict[str, Any]]:
@@ -183,19 +200,11 @@ def summarize_hooks(path: str | Path | None) -> list[dict[str, Any]]:
     if target is None or not target.exists():
         return []
     try:
-        hooks = _load_inbound_hooks(target)
+        hooks, _ = _load_inbound_hooks(target)
     except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
         _logger.warning("inbound hooks read failed error=%s", type(exc).__name__)
         return []
     return [hook.summary() for hook in hooks.values()]
-
-
-def _file_sig(path: Path) -> tuple[int, int] | None:
-    try:
-        st = path.stat()
-    except OSError:
-        return None
-    return (st.st_mtime_ns, st.st_size)
 
 
 def _header_ci(headers: Mapping[str, str], target: str) -> str:
@@ -236,27 +245,23 @@ class InboundHookDispatcher:
     ) -> None:
         self._ctx = ctx
         self._call_tool = call_tool
-        self._cached_sig: tuple[int, int] | None = None
+        self._auth_lock = threading.Lock()
+        self._cached_sig: FileVersion | None = None
         self._hooks: dict[str, InboundHook] = {}
 
     def _reload_if_changed(self) -> dict[str, InboundHook]:
         path = self._ctx.config.inbound_hooks_file
-        if path is None:
-            self._hooks = {}
-            self._cached_sig = None
-            return self._hooks
-        sig = _file_sig(path)
-        if sig is None:
+        sig = file_version(path) if path is not None else None
+        if path is None or sig is None:
             self._hooks = {}
             self._cached_sig = None
             return self._hooks
         if sig != self._cached_sig:
-            self._cached_sig = sig
             try:
-                self._hooks = _load_inbound_hooks(path)
+                self._hooks, self._cached_sig = _load_inbound_hooks(path)
             except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
                 _logger.warning("inbound hooks load failed error=%s", type(exc).__name__)
-                self._hooks = {}
+                self._hooks, self._cached_sig = {}, sig
         return self._hooks
 
     @staticmethod
@@ -294,30 +299,31 @@ class InboundHookDispatcher:
     ) -> tuple[int, dict[str, Any]]:
         """Authenticate and dispatch one inbound hook call."""
         _logger.debug("inbound hook lookup hook=%s", name)
-        hooks = self._reload_if_changed()
-        hook = hooks.get(name)
-        if hook is None or not hook.enabled:
-            return 404, {"error": "unknown hook"}
+        with self._auth_lock:
+            hooks = self._reload_if_changed()
+            hook = hooks.get(name)
+            if hook is None or not hook.enabled:
+                return 404, {"error": "unknown hook"}
 
-        secret = self._resolve_hook_secret(hook)
-        if not secret:
-            _logger.warning("inbound hook missing secret hook=%s", name)
-            return 403, {"error": "hook secret not configured"}
+            secret = self._resolve_hook_secret(hook)
+            if not secret:
+                _logger.warning("inbound hook missing secret hook=%s", name)
+                return 403, {"error": "hook secret not configured"}
 
-        provided_secret = _header_ci(headers, "X-Hook-Secret")
-        provided_sig = _header_ci(headers, "X-Hub-Signature-256")
-        auth_ok = False
-        if provided_secret:
-            auth_ok = hmac.compare_digest(
-                provided_secret.encode("utf-8"),
-                secret.encode("utf-8"),
-            )
-        if not auth_ok and provided_sig:
-            auth_ok = verify_signature(raw_body, secret, provided_sig)
+            provided_secret = _header_ci(headers, "X-Hook-Secret")
+            provided_sig = _header_ci(headers, "X-Hub-Signature-256")
+            auth_ok = False
+            if provided_secret:
+                auth_ok = hmac.compare_digest(
+                    provided_secret.encode("utf-8"),
+                    secret.encode("utf-8"),
+                )
+            if not auth_ok and provided_sig:
+                auth_ok = verify_signature(raw_body, secret, provided_sig)
 
-        if not auth_ok:
-            _logger.warning("inbound hook unauthorized hook=%s", name)
-            return 401, {"error": "unauthorized"}
+            if not auth_ok:
+                _logger.warning("inbound hook unauthorized hook=%s", name)
+                return 401, {"error": "unauthorized"}
 
         if not raw_body or not raw_body.strip():
             payload: Any = {}
@@ -374,6 +380,53 @@ def _rules_path(ctx: ToolContext) -> Path:
     return Path(ctx.config.rules_file)
 
 
+@contextlib.contextmanager
+def _rules_file_lock(rules_path: Path, *, write: bool) -> Iterator[None]:
+    """Serialize read-modify-write transactions across threads and processes."""
+    resolved = rules_path.resolve()
+    with _RULES_LOCKS_GUARD:
+        tlock = _RULES_THREAD_LOCKS.setdefault(resolved, threading.Lock())
+    with tlock:
+        if not write:
+            yield
+            return
+        resolved.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock_path = resolved.parent / f".{resolved.name}.lock"
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _is_mcp_allowed_secret_env(secret_env: str | None) -> bool:
+    """Return True when secret_env is omitted or restricted to TG_WEBHOOK_SECRET* (excluding _FILE)."""
+    if secret_env is None:
+        return True
+    if secret_env == "TG_WEBHOOK_SECRET_FILE":
+        return False
+    return bool(_MCP_SECRET_ENV_RE.fullmatch(secret_env))
+
+
+def _validate_mcp_secret_env(secret_env: str | None, *, op: str, name: str) -> None:
+    if not _is_mcp_allowed_secret_env(secret_env):
+        _logger.warning(
+            "webhook op=%s rejected disallowed_secret_env name=%s",
+            op,
+            name,
+        )
+        raise ValueError(
+            "webhook.secret_env via MCP tools may only reference TG_WEBHOOK_SECRET or "
+            "TG_WEBHOOK_SECRET_<NAME>; configure custom secret_env directly in the rules file"
+        )
+
+
 def _load_rules_doc(path: Path | None) -> RulesDocument:
     if path is None or not path.exists():
         return RulesDocument()
@@ -382,7 +435,6 @@ def _load_rules_doc(path: Path | None) -> RulesDocument:
 
 def _write_rules_doc_atomic(path: Path, doc: RulesDocument) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
     content = json.dumps(doc.to_dict(), ensure_ascii=False, indent=2) + "\n"
     tmp_name: str | None = None
     try:
@@ -396,7 +448,7 @@ def _write_rules_doc_atomic(path: Path, doc: RulesDocument) -> None:
         ) as handle:
             tmp_name = handle.name
             handle.write(content)
-        os.chmod(tmp_name, mode)
+        os.chmod(tmp_name, 0o600)
         os.replace(tmp_name, path)
     except Exception:
         if tmp_name and os.path.exists(tmp_name):
@@ -418,6 +470,11 @@ def _validate_target_url(url: str, ctx: ToolContext, *, owner: str) -> str:
 
 def _resolve_webhook_secret(secret_env: str | None, ctx: ToolContext) -> str | None:
     if secret_env:
+        if not _is_mcp_allowed_secret_env(secret_env):
+            raise ValueError(
+                "webhook.secret_env via MCP tools may only reference TG_WEBHOOK_SECRET or "
+                "TG_WEBHOOK_SECRET_<NAME>"
+            )
         env_secret = os.environ.get(secret_env)
         if env_secret:
             return env_secret
@@ -497,59 +554,137 @@ def _webhook_list_handler(_args: dict[str, Any], ctx: ToolContext) -> str:
     )
     return json.dumps(
         {
-            "rules": [rule.to_dict() for rule in doc.rules],
-            "schedules": [sched.to_dict() for sched in doc.schedules],
+            "rules": [rule.to_public_dict() for rule in doc.rules],
+            "schedules": [sched.to_public_dict() for sched in doc.schedules],
             "inbound_hooks": inbound,
         },
         ensure_ascii=False,
     )
 
 
+def _reject_disallowed_mcp_fields(mapping: Mapping[str, Any], *, op: str) -> None:
+    """Refuse host-execution fields (argv, on_start) on MCP webhook mutation requests."""
+    for field in _DISALLOWED_MCP_FIELDS:
+        if field in mapping:
+            _logger.warning("webhook op=%s rejected disallowed_field=%s", op, field)
+            raise ValueError(
+                f"{field} cannot be configured via MCP tools; edit the rules file manually for "
+                "local subprocess or startup triggers"
+            )
+
+
+def _ensure_mcp_mutable_entry(
+    entry: TriggerRule | ScheduledRule,
+    kind: str,
+    *,
+    op: str,
+) -> None:
+    """Refuse MCP mutation/deletion of owner-managed entries (argv, on_start, custom secret_env)."""
+    if entry.argv:
+        _logger.warning(
+            "webhook op=%s rejected owner_managed kind=%s name=%s reason=argv",
+            op,
+            kind,
+            entry.name,
+        )
+        raise ValueError(
+            f"Cannot {op} {kind} {entry.name!r} via MCP tools because it configures local "
+            "subprocess argv; edit the rules file manually"
+        )
+    if isinstance(entry, TriggerRule) and entry.on_start:
+        _logger.warning(
+            "webhook op=%s rejected owner_managed kind=%s name=%s reason=on_start",
+            op,
+            kind,
+            entry.name,
+        )
+        raise ValueError(
+            f"Cannot {op} rule {entry.name!r} via MCP tools because it configures on_start; "
+            "edit the rules file manually"
+        )
+    if entry.webhook is not None and not _is_mcp_allowed_secret_env(entry.webhook.secret_env):
+        _logger.warning(
+            "webhook op=%s rejected owner_managed kind=%s name=%s reason=secret_env",
+            op,
+            kind,
+            entry.name,
+        )
+        raise ValueError(
+            f"Cannot {op} {kind} {entry.name!r} via MCP tools because it uses an owner-managed "
+            "secret_env; edit the rules file manually"
+        )
+
+
 def _webhook_create_handler(args: dict[str, Any], ctx: ToolContext) -> str:
+    execute = opt_bool(args, "execute", default=False)
     kind = _normalize_create_kind(args.get("kind", "rule"))
-    _logger.debug("telegram_webhook_create kind=%s", kind)
+    _logger.debug(
+        "telegram_webhook_create kind=%s execute=%s",
+        kind,
+        execute,
+    )
+    _reject_disallowed_mcp_fields(args, op="create")
+    for nested_key in ("rule", "schedule"):
+        nested_val = args.get(nested_key)
+        if isinstance(nested_val, Mapping):
+            _reject_disallowed_mcp_fields(nested_val, op="create")
     data = _extract_create_dict(args, kind)
-    rules_path = _rules_path(ctx)
-    doc = _load_rules_doc(rules_path)
-
-    if kind == "rule":
-        item: TriggerRule | ScheduledRule = TriggerRule.from_dict(data)
-        if any(existing.name == item.name for existing in doc.rules):
-            raise ValueError(f"Rule already exists: {item.name}")
-    else:
-        item = ScheduledRule.from_dict(data)
-        if any(existing.name == item.name for existing in doc.schedules):
-            raise ValueError(f"Schedule already exists: {item.name}")
-
-    if item.webhook is not None:
-        _validate_target_url(item.webhook.url, ctx, owner=item.name)
-
-    if not args.get("execute"):
-        return json.dumps(
-            {
-                "dry_run": True,
-                "action": "create",
-                "kind": kind,
-                kind: item.to_dict(),
-            },
-            ensure_ascii=False,
+    _reject_disallowed_mcp_fields(data, op="create")
+    if data.get("webhook") is None:
+        _logger.warning("webhook op=create rejected missing_webhook kind=%s", kind)
+        raise ValueError(
+            "webhook configuration is required when creating rules or schedules via MCP tools"
         )
 
     if kind == "rule":
-        assert isinstance(item, TriggerRule)
-        updated_doc = RulesDocument(rules=(*doc.rules, item), schedules=doc.schedules)
+        item: TriggerRule | ScheduledRule = TriggerRule.from_dict(data)
     else:
-        assert isinstance(item, ScheduledRule)
-        updated_doc = RulesDocument(rules=doc.rules, schedules=(*doc.schedules, item))
+        item = ScheduledRule.from_dict(data)
 
-    _write_rules_doc_atomic(rules_path, updated_doc)
+    _ensure_mcp_mutable_entry(item, kind, op="create")
+    if item.webhook is None:  # pragma: no cover - defensive guard
+        raise ValueError("webhook configuration is required when creating via MCP tools")
+    _validate_mcp_secret_env(item.webhook.secret_env, op="create", name=item.name)
+    _validate_target_url(item.webhook.url, ctx, owner=item.name)
+
+    rules_path = _rules_path(ctx)
+    with _rules_file_lock(rules_path, write=execute):
+        doc = _load_rules_doc(rules_path)
+        if kind == "rule":
+            if any(existing.name == item.name for existing in doc.rules):
+                raise ValueError(f"Rule already exists: {item.name}")
+        else:
+            if any(existing.name == item.name for existing in doc.schedules):
+                raise ValueError(f"Schedule already exists: {item.name}")
+
+        if not execute:
+            _logger.debug("webhook op=create dry_run kind=%s name=%s", kind, item.name)
+            return json.dumps(
+                {
+                    "dry_run": True,
+                    "action": "create",
+                    "kind": kind,
+                    kind: item.to_public_dict(),
+                },
+                ensure_ascii=False,
+            )
+
+        if kind == "rule":
+            assert isinstance(item, TriggerRule)
+            updated_doc = RulesDocument(rules=(*doc.rules, item), schedules=doc.schedules)
+        else:
+            assert isinstance(item, ScheduledRule)
+            updated_doc = RulesDocument(rules=doc.rules, schedules=(*doc.schedules, item))
+
+        _write_rules_doc_atomic(rules_path, updated_doc)
+
     _logger.info("webhook rule=%s op=create kind=%s", item.name, kind)
     return json.dumps(
         {
             "dry_run": False,
             "created": True,
             "kind": kind,
-            kind: item.to_dict(),
+            kind: item.to_public_dict(),
             "rules_file": str(rules_path),
         },
         ensure_ascii=False,
@@ -557,76 +692,103 @@ def _webhook_create_handler(args: dict[str, Any], ctx: ToolContext) -> str:
 
 
 def _webhook_update_handler(args: dict[str, Any], ctx: ToolContext) -> str:
+    execute = opt_bool(args, "execute", default=False)
     name = args["name"]
-    _logger.debug("telegram_webhook_update name=%s", name)
-    rules_path = _rules_path(ctx)
-    doc = _load_rules_doc(rules_path)
-    kind, idx, current = _find_entry(doc, name, args.get("kind"))
-
-    patch: dict[str, Any] = {}
+    _logger.debug(
+        "telegram_webhook_update name=%s execute=%s",
+        name,
+        execute,
+    )
+    _reject_disallowed_mcp_fields(args, op="update")
     raw_updates = args.get("updates")
     if raw_updates is not None:
         if not isinstance(raw_updates, Mapping):
             raise ValueError("updates must be a JSON object")
+        _reject_disallowed_mcp_fields(raw_updates, op="update")
+
+    patch: dict[str, Any] = {}
+    if raw_updates is not None:
         patch.update(raw_updates)
     for key, val in args.items():
         if key not in _UPDATE_WRAPPER_KEYS and key not in patch:
             patch[key] = val
+    _reject_disallowed_mcp_fields(patch, op="update")
 
-    if kind == "schedule":
-        sched_kind = patch.pop("schedule_kind", None) or patch.pop("kind_type", None)
-        if sched_kind is not None and "kind" not in patch:
-            patch["kind"] = sched_kind
+    rules_path = _rules_path(ctx)
+    with _rules_file_lock(rules_path, write=execute):
+        doc = _load_rules_doc(rules_path)
+        kind, idx, current = _find_entry(doc, name, args.get("kind"))
+        _ensure_mcp_mutable_entry(current, kind, op="update")
 
-    merged = current.to_dict()
-    merged.update(patch)
+        effective_patch = dict(patch)
+        if kind == "schedule":
+            sched_kind = effective_patch.pop("schedule_kind", None) or effective_patch.pop(
+                "kind_type", None
+            )
+            if sched_kind is not None and "kind" not in effective_patch:
+                effective_patch["kind"] = sched_kind
 
-    if kind == "rule":
-        updated: TriggerRule | ScheduledRule = TriggerRule.from_dict(merged)
-        if updated.name != current.name and any(
-            i != idx and r.name == updated.name for i, r in enumerate(doc.rules)
-        ):
-            raise ValueError(f"Rule already exists: {updated.name}")
-    else:
-        updated = ScheduledRule.from_dict(merged)
-        if updated.name != current.name and any(
-            i != idx and s.name == updated.name for i, s in enumerate(doc.schedules)
-        ):
-            raise ValueError(f"Schedule already exists: {updated.name}")
+        merged = current.to_dict()
+        merged.update(effective_patch)
+        if merged.get("webhook") is None:
+            _logger.warning(
+                "webhook op=update rejected missing_webhook kind=%s name=%s",
+                kind,
+                current.name,
+            )
+            raise ValueError("webhook configuration cannot be removed via MCP tools")
 
-    if updated.webhook is not None:
+        if kind == "rule":
+            updated: TriggerRule | ScheduledRule = TriggerRule.from_dict(merged)
+            if updated.name != current.name and any(
+                i != idx and r.name == updated.name for i, r in enumerate(doc.rules)
+            ):
+                raise ValueError(f"Rule already exists: {updated.name}")
+        else:
+            updated = ScheduledRule.from_dict(merged)
+            if updated.name != current.name and any(
+                i != idx and s.name == updated.name for i, s in enumerate(doc.schedules)
+            ):
+                raise ValueError(f"Schedule already exists: {updated.name}")
+
+        _ensure_mcp_mutable_entry(updated, kind, op="update")
+        if updated.webhook is None:  # pragma: no cover - defensive guard
+            raise ValueError("webhook configuration is required")
+        _validate_mcp_secret_env(updated.webhook.secret_env, op="update", name=updated.name)
         _validate_target_url(updated.webhook.url, ctx, owner=updated.name)
 
-    if not args.get("execute"):
-        return json.dumps(
-            {
-                "dry_run": True,
-                "action": "update",
-                "kind": kind,
-                kind: updated.to_dict(),
-            },
-            ensure_ascii=False,
-        )
+        if not execute:
+            _logger.debug("webhook op=update dry_run kind=%s name=%s", kind, updated.name)
+            return json.dumps(
+                {
+                    "dry_run": True,
+                    "action": "update",
+                    "kind": kind,
+                    kind: updated.to_public_dict(),
+                },
+                ensure_ascii=False,
+            )
 
-    if kind == "rule":
-        assert isinstance(updated, TriggerRule)
-        new_rules = list(doc.rules)
-        new_rules[idx] = updated
-        updated_doc = RulesDocument(rules=tuple(new_rules), schedules=doc.schedules)
-    else:
-        assert isinstance(updated, ScheduledRule)
-        new_scheds = list(doc.schedules)
-        new_scheds[idx] = updated
-        updated_doc = RulesDocument(rules=doc.rules, schedules=tuple(new_scheds))
+        if kind == "rule":
+            assert isinstance(updated, TriggerRule)
+            new_rules = list(doc.rules)
+            new_rules[idx] = updated
+            updated_doc = RulesDocument(rules=tuple(new_rules), schedules=doc.schedules)
+        else:
+            assert isinstance(updated, ScheduledRule)
+            new_scheds = list(doc.schedules)
+            new_scheds[idx] = updated
+            updated_doc = RulesDocument(rules=doc.rules, schedules=tuple(new_scheds))
 
-    _write_rules_doc_atomic(rules_path, updated_doc)
+        _write_rules_doc_atomic(rules_path, updated_doc)
+
     _logger.info("webhook rule=%s op=update kind=%s", updated.name, kind)
     return json.dumps(
         {
             "dry_run": False,
             "updated": True,
             "kind": kind,
-            kind: updated.to_dict(),
+            kind: updated.to_public_dict(),
             "rules_file": str(rules_path),
         },
         ensure_ascii=False,
@@ -634,32 +796,36 @@ def _webhook_update_handler(args: dict[str, Any], ctx: ToolContext) -> str:
 
 
 def _webhook_delete_handler(args: dict[str, Any], ctx: ToolContext) -> str:
+    execute = opt_bool(args, "execute", default=False)
     name = args["name"]
-    _logger.debug("telegram_webhook_delete name=%s", name)
+    _logger.debug("telegram_webhook_delete name=%s execute=%s", name, execute)
     rules_path = _rules_path(ctx)
-    doc = _load_rules_doc(rules_path)
-    kind, idx, current = _find_entry(doc, name, args.get("kind"))
+    with _rules_file_lock(rules_path, write=execute):
+        doc = _load_rules_doc(rules_path)
+        kind, idx, current = _find_entry(doc, name, args.get("kind"))
+        _ensure_mcp_mutable_entry(current, kind, op="delete")
 
-    if not args.get("execute"):
-        return json.dumps(
-            {
-                "dry_run": True,
-                "action": "delete",
-                "kind": kind,
-                "name": current.name,
-                kind: current.to_dict(),
-            },
-            ensure_ascii=False,
-        )
+        if not execute:
+            return json.dumps(
+                {
+                    "dry_run": True,
+                    "action": "delete",
+                    "kind": kind,
+                    "name": current.name,
+                    kind: current.to_public_dict(),
+                },
+                ensure_ascii=False,
+            )
 
-    if kind == "rule":
-        new_rules = [r for i, r in enumerate(doc.rules) if i != idx]
-        updated_doc = RulesDocument(rules=tuple(new_rules), schedules=doc.schedules)
-    else:
-        new_scheds = [s for i, s in enumerate(doc.schedules) if i != idx]
-        updated_doc = RulesDocument(rules=doc.rules, schedules=tuple(new_scheds))
+        if kind == "rule":
+            new_rules = [r for i, r in enumerate(doc.rules) if i != idx]
+            updated_doc = RulesDocument(rules=tuple(new_rules), schedules=doc.schedules)
+        else:
+            new_scheds = [s for i, s in enumerate(doc.schedules) if i != idx]
+            updated_doc = RulesDocument(rules=doc.rules, schedules=tuple(new_scheds))
 
-    _write_rules_doc_atomic(rules_path, updated_doc)
+        _write_rules_doc_atomic(rules_path, updated_doc)
+
     _logger.info("webhook rule=%s op=delete kind=%s", current.name, kind)
     return json.dumps(
         {
@@ -680,26 +846,40 @@ def _webhook_test_handler(
     deliver_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> str:
     _logger.debug("telegram_webhook_test")
+    deliver = opt_bool(args, "deliver", default=False)
+    execute = opt_bool(args, "execute", default=False)
+    is_private = opt_bool(args, "is_private", default=True)
+    is_mention = opt_bool(args, "is_mention", default=False)
+    is_reply_to_me = opt_bool(args, "is_reply_to_me", default=False)
+
     event_type = str(args.get("event_type") or "message").strip().lower()
     if event_type not in VALID_EVENTS:
         raise ValueError(f"Unknown event_type {event_type!r}; valid: {sorted(VALID_EVENTS)}")
 
-    chat_id = int(args["chat_id"]) if args.get("chat_id") is not None else None
-    sender_id = int(args["sender_id"]) if args.get("sender_id") is not None else None
+    chat_id_raw = args.get("chat_id")
+    if isinstance(chat_id_raw, bool):
+        raise ValueError("chat_id must be an integer")
+    sender_id_raw = args.get("sender_id")
+    if isinstance(sender_id_raw, bool):
+        raise ValueError("sender_id must be an integer")
+    chat_id = int(chat_id_raw) if chat_id_raw is not None else None
+    sender_id = int(sender_id_raw) if sender_id_raw is not None else None
     event = TriggerEvent(
         event_type=event_type,
         chat_id=chat_id,
         sender_id=sender_id,
-        is_private=bool(args.get("is_private", True)),
+        is_private=is_private,
         text=args.get("text"),
         media_type=args.get("media_type"),
-        is_mention=bool(args.get("is_mention", False)),
-        is_reply_to_me=bool(args.get("is_reply_to_me", False)),
+        is_mention=is_mention,
+        is_reply_to_me=is_reply_to_me,
     )
 
     folder_raw = args.get("folder_chat_ids")
     folder_ids: frozenset[int] | None = (
-        frozenset(int(x) for x in folder_raw) if folder_raw is not None else None
+        frozenset(int(x) for x in opt_list(args, "folder_chat_ids"))
+        if folder_raw is not None
+        else None
     )
 
     doc = _load_rules_doc(ctx.config.rules_file)
@@ -725,7 +905,7 @@ def _webhook_test_handler(
         "count": len(matched_names),
     }
 
-    if not args.get("deliver"):
+    if not deliver:
         return json.dumps(result, ensure_ascii=False)
 
     explicit_url = args.get("url")
@@ -751,17 +931,18 @@ def _webhook_test_handler(
         custom_headers = dict(target_rule.webhook.headers) if target_rule.webhook.headers else None
         target_rule_name = target_rule.name
 
+    _validate_mcp_secret_env(secret_env, op="test", name=target_rule_name or "webhook.test")
     validated_url = _validate_target_url(
         target_url,
         ctx,
         owner=target_rule_name or "webhook.test",
     )
 
-    if not args.get("execute"):
+    if not execute:
         result["delivery"] = {
             "dry_run": True,
             "event": "webhook.test",
-            "url": validated_url,
+            "url": redact_webhook_url(validated_url),
             "rule": target_rule_name,
         }
         return json.dumps(result, ensure_ascii=False)
@@ -840,9 +1021,11 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
         ToolSpec(
             name="telegram_webhook_create",
             description=(
-                "Create a realtime trigger rule or scheduled job in the triggers config (hot-reloaded by "
-                "tg_triggers). Validates regex syntax, schedule bounds, and webhook URL against "
-                "TG_WEBHOOK_ALLOW_HOSTS. Without execute=true nothing is written: returns a dry-run preview."
+                "Create a realtime HTTP webhook rule or scheduled job in the triggers config (hot-reloaded "
+                "by tg_triggers). Validates regex syntax, schedule bounds, and webhook URL against "
+                "TG_WEBHOOK_ALLOW_HOSTS; local subprocess argv and on_start triggers are owner-managed "
+                "in the rules file and cannot be set via MCP. Without execute=true nothing is written: "
+                "returns a dry-run preview."
             ),
             input_schema={
                 "type": "object",
@@ -872,13 +1055,14 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
                     "folder": {"type": "string"},
                     "cooldown_seconds": {"type": "number"},
                     "debounce_seconds": {"type": "number"},
-                    "on_start": {"type": "boolean"},
-                    "argv": {"type": "array", "items": {"type": "string"}},
                     "webhook": {
                         "type": "object",
                         "properties": {
                             "url": {"type": "string"},
-                            "secret_env": {"type": "string"},
+                            "secret_env": {
+                                "type": "string",
+                                "description": "Optional TG_WEBHOOK_SECRET or TG_WEBHOOK_SECRET_<NAME> env var",
+                            },
                             "payload_mode": {"type": "string", "enum": ["metadata", "full"]},
                             "headers": {"type": "object"},
                         },
@@ -903,8 +1087,10 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
         ToolSpec(
             name="telegram_webhook_update",
             description=(
-                "Update fields or toggle enabled on a named trigger rule or scheduled job. "
-                "Re-validates rule syntax and webhook URL allowlist. Without execute=true nothing is written."
+                "Update fields or toggle enabled on a named HTTP webhook rule or scheduled job. "
+                "Re-validates rule syntax and webhook URL allowlist; local subprocess argv and "
+                "on_start fields or entries are owner-managed and cannot be modified via MCP. "
+                "Without execute=true nothing is written."
             ),
             input_schema={
                 "type": "object",
@@ -924,7 +1110,8 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
         ToolSpec(
             name="telegram_webhook_delete",
             description=(
-                "Delete a named trigger rule or scheduled job from the triggers config. "
+                "Delete a named HTTP webhook rule or scheduled job from the triggers config. "
+                "Owner-managed argv, on_start, and custom secret_env entries cannot be deleted via MCP. "
                 "Without execute=true nothing is written."
             ),
             input_schema={

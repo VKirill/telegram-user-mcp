@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
+import ipaddress
 import json
 import os
 import re
@@ -17,6 +19,11 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import urlparse
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None  # type: ignore[assignment]
+
 from telegram_user_mcp.infrastructure.errors import UserError
 from telegram_user_mcp.infrastructure.logging import get_logger
 
@@ -28,7 +35,8 @@ DELIVERY_RECORD_FIELDS = (
     "rule",
     "event",
     "target_host",
-    "target_path",
+    "target_scheme",
+    "target_port",
     "ok",
     "status_code",
     "attempts",
@@ -38,14 +46,41 @@ DELIVERY_RECORD_FIELDS = (
 
 _PROTECTED_HEADERS = frozenset(
     {
+        "host",
         "content-type",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "proxy-connection",
+        "keep-alive",
+        "te",
+        "trailer",
+        "upgrade",
         "x-telegram-mcp-event",
         "x-telegram-mcp-delivery",
         "x-telegram-mcp-signature-256",
     }
 )
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 _HISTORY_LOCK = threading.Lock()
+
+
+def _has_forbidden_header_chars(value: str) -> bool:
+    return any(not ch.isprintable() or ord(ch) > 255 for ch in value)
+
+
+def _validate_custom_header(name: str, value: str) -> tuple[str, str]:
+    if not name or not _HEADER_NAME_RE.fullmatch(name):
+        raise UserError(f"Invalid webhook header name: {name!r}", code="WEBHOOK_INVALID_HEADER")
+    if _has_forbidden_header_chars(value):
+        raise UserError(
+            f"Webhook header {name!r} must contain printable Latin-1 characters",
+            code="WEBHOOK_INVALID_HEADER",
+        )
+    return name, value
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -98,10 +133,13 @@ def validate_webhook_url(url: str, allow_hosts: Sequence[str]) -> str:
     """Validate webhook scheme, forbid userinfo, and enforce host allowlist (fail-closed)."""
     if not isinstance(url, str) or not url or url != url.strip():
         raise UserError("Webhook URL must be a non-empty URL without surrounding whitespace", code="WEBHOOK_INVALID_URL")
-    if any(ch in url for ch in ("\r", "\n", "\x00")):
-        raise UserError("Webhook URL contains invalid control characters", code="WEBHOOK_INVALID_URL")
+    if any(not "!" <= ch <= "~" or ch == "\\" for ch in url):
+        raise UserError("Webhook URL contains an invalid character", code="WEBHOOK_INVALID_URL")
 
-    parsed = urlparse(url)
+    try:
+        parsed = urlparse(url)
+    except ValueError as exc:
+        raise UserError("Invalid webhook URL", code="WEBHOOK_INVALID_URL") from exc
     if parsed.scheme.lower() not in ("http", "https"):
         raise UserError("Webhook URL must use http or https", code="WEBHOOK_INVALID_URL")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
@@ -111,9 +149,17 @@ def validate_webhook_url(url: str, allow_hosts: Sequence[str]) -> str:
     except ValueError as exc:
         raise UserError("Webhook URL contains an invalid port", code="WEBHOOK_INVALID_URL") from exc
 
-    host = (parsed.hostname or "").lower().rstrip(".")
-    if not host:
-        raise UserError("Webhook URL must include a host", code="WEBHOOK_INVALID_URL")
+    host = (parsed.hostname or "").lower().removesuffix(".")
+    if "[" in parsed.netloc or "]" in parsed.netloc:
+        # Validate the whole authority, not just the substring between brackets.
+        if not re.fullmatch(r"\[[0-9A-Fa-f:.]+\](?::[0-9]+)?", parsed.netloc):
+            raise UserError("Invalid IPv6 webhook authority", code="WEBHOOK_INVALID_URL")
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError as exc:
+            raise UserError("Invalid IPv6 webhook host", code="WEBHOOK_INVALID_URL") from exc
+    elif len(host) > 253 or not all(_DNS_LABEL.fullmatch(label) for label in host.split(".")):
+        raise UserError("Invalid webhook host", code="WEBHOOK_INVALID_URL")
 
     patterns = tuple(p for p in (_normalize_host_pattern(item) for item in allow_hosts) if p)
     if not patterns or not any(_host_matches(host, pattern) for pattern in patterns):
@@ -149,15 +195,13 @@ def _default_transport(
     try:
         with opener.open(req, timeout=timeout) as resp:
             status = getattr(resp, "status", None) or resp.getcode()
-            return int(status), resp.read()
+            return int(status), b""
     except urllib.error.HTTPError as exc:
         try:
-            err_body = exc.read()
-        except Exception:
-            err_body = b""
+            code = int(exc.code)
         finally:
             exc.close()
-        return int(exc.code), err_body
+        return code, b""
 
 
 def _extract_status_code(result: Any) -> int:
@@ -171,14 +215,9 @@ def _extract_status_code(result: Any) -> int:
     raise ValueError("Unsupported transport response")
 
 
-def _sanitize_record(record: Mapping[str, Any]) -> dict[str, Any]:
-    clean: dict[str, Any] = {}
-    for key in DELIVERY_RECORD_FIELDS:
-        value = record.get(key)
-        if key == "target_path" and isinstance(value, str):
-            value = value.split("?", 1)[0].split("#", 1)[0] or "/"
-        clean[key] = value
-    return clean
+def public_delivery_record(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Drop private fields (including paths saved by earlier versions)."""
+    return {key: record.get(key) for key in DELIVERY_RECORD_FIELDS}
 
 
 def append_delivery_record(
@@ -188,34 +227,45 @@ def append_delivery_record(
     limit: int = 200,
 ) -> None:
     """Append a metadata-only delivery record to a 0o600 JSONL file and trim to ``limit``."""
-    clean = _sanitize_record(record)
+    clean = public_delivery_record(record)
     serialized = json.dumps(clean, ensure_ascii=False, separators=(",", ":"))
     target = Path(path)
 
     with _HISTORY_LOCK:
         target.parent.mkdir(parents=True, exist_ok=True)
-        lines: list[str] = []
-        if target.exists():
-            raw_text = target.read_text(encoding="utf-8")
-            lines = [line for line in raw_text.splitlines() if line.strip()]
-        lines.append(serialized)
-        if limit <= 0:
-            kept: list[str] = []
-        else:
-            kept = lines[-limit:]
-        content = ("\n".join(kept) + "\n") if kept else ""
-
-        fd, tmp_name = tempfile.mkstemp(prefix=".wh-", suffix=".tmp", dir=str(target.parent))
+        lock_path = target.parent / f".{target.name}.lock"
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            os.chmod(tmp_name, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(content)
-            os.replace(tmp_name, target)
-            os.chmod(target, 0o600)
-        except Exception:
-            if os.path.exists(tmp_name):
-                os.unlink(tmp_name)
-            raise
+            if fcntl is not None:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            try:
+                lines: list[str] = []
+                if target.exists():
+                    raw_text = target.read_text(encoding="utf-8")
+                    lines = [line for line in raw_text.splitlines() if line.strip()]
+                lines.append(serialized)
+                if limit <= 0:
+                    kept: list[str] = []
+                else:
+                    kept = lines[-limit:]
+                content = ("\n".join(kept) + "\n") if kept else ""
+
+                fd, tmp_name = tempfile.mkstemp(prefix=".wh-", suffix=".tmp", dir=str(target.parent))
+                try:
+                    os.chmod(tmp_name, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                        handle.write(content)
+                    os.replace(tmp_name, target)
+                    os.chmod(target, 0o600)
+                except Exception:
+                    if os.path.exists(tmp_name):
+                        os.unlink(tmp_name)
+                    raise
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
 
 
 def read_delivery_history(
@@ -241,7 +291,7 @@ def read_delivery_history(
             continue
         if rule is not None and item.get("rule") != rule:
             continue
-        records.append(_sanitize_record(item))
+        records.append(public_delivery_record(item))
     return list(reversed(records[-limit:]))
 
 
@@ -260,6 +310,7 @@ def deliver_webhook(
     rule_name: str | None = None,
     transport: Callable[..., Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    cancelled: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Validate ``url`` against ``allow_hosts`` and POST JSON ``payload`` with HMAC and retries.
 
@@ -275,15 +326,19 @@ def deliver_webhook(
 
     parsed = urlparse(validated_url)
     target_host = (parsed.hostname or "").lower()
-    target_path = parsed.path or "/"
     delivery_id = str(uuid.uuid4())
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
     req_headers: dict[str, str] = {}
     if headers:
         for key, value in headers.items():
-            if str(key).lower() not in _PROTECTED_HEADERS:
-                req_headers[str(key)] = str(value)
+            key_str = str(key)
+            val_str = str(value)
+            if key_str.lower() in _PROTECTED_HEADERS:
+                continue
+            clean_key, clean_val = _validate_custom_header(key_str, val_str)
+            req_headers[clean_key] = clean_val
+    req_headers["Host"] = parsed.netloc
     req_headers["Content-Type"] = "application/json"
     req_headers["X-Telegram-MCP-Event"] = event
     req_headers["X-Telegram-MCP-Delivery"] = delivery_id
@@ -301,6 +356,11 @@ def deliver_webhook(
     retryable = False
 
     for attempt in range(1, max_attempts + 1):
+        if cancelled is not None and cancelled():
+            status_code = None
+            error = "rule_changed"
+            retryable = False
+            break
         attempts = attempt
         _logger.debug(
             "webhook start delivery=%s event=%s host=%s attempt=%d",
@@ -325,7 +385,11 @@ def deliver_webhook(
             ok = False
             error = f"HTTP {status_code}"
             retryable = status_code == 429 or 500 <= status_code <= 599
-        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        except UnicodeEncodeError as exc:
+            status_code = None
+            error = type(exc).__name__
+            retryable = False
+        except (http.client.HTTPException, urllib.error.URLError, OSError) as exc:
             status_code = None
             ok = False
             error = type(exc).__name__
@@ -343,7 +407,8 @@ def deliver_webhook(
         "rule": rule_name,
         "event": event,
         "target_host": target_host,
-        "target_path": target_path,
+        "target_scheme": parsed.scheme,
+        "target_port": parsed.port,
         "ok": ok,
         "status_code": status_code,
         "attempts": attempts,

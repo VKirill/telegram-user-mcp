@@ -104,7 +104,11 @@ class TriggerPaths:
     webhook_state_file: Path | None = None
     webhook: WebhookConfig = field(default_factory=WebhookConfig)
 
+    outbox_dir: Path | None = None
+
     def __post_init__(self) -> None:
+        if self.outbox_dir is None:
+            object.__setattr__(self, "outbox_dir", _outbox_dir({}, self.root))
         if self.inbound_hooks_file is None:
             object.__setattr__(
                 self,
@@ -165,6 +169,10 @@ def webhook_config(
     )
 
 
+def _outbox_dir(env: Mapping[str, str], root: Path) -> Path:
+    return Path(env.get("TG_OUTBOX") or (root / "outbox"))
+
+
 def client_paths(
     launcher_dir: str | Path | None = None,
     environ: Mapping[str, str] | None = None,
@@ -184,7 +192,7 @@ def client_paths(
         if root.parent.name == "accounts"
         else (root.parent if root.name == "client" else private_dir.parent)
     )
-    outbox_dir = Path(env.get("TG_OUTBOX") or (stack_dir / "outbox"))
+    outbox_dir = _outbox_dir(env, stack_dir)
     lock_wait = int(env.get("TG_LOCK_WAIT", "60"))
     return ClientPaths(
         root=root,
@@ -217,7 +225,7 @@ def server_config(
         env.get("TG_PRIVATE_DIR") or (resolved_root / "accounts" / account / "private")
     )
     timeout = int(env.get("TG_TIMEOUT", "180"))
-    outbox_dir = Path(env.get("TG_OUTBOX") or (resolved_root / "outbox"))
+    outbox_dir = _outbox_dir(env, resolved_root)
     host = env.get("TG_MCP_HOST", "127.0.0.1")
     port = env.get("TG_MCP_PORT", "12020")
     public_url = (env.get("TG_MCP_PUBLIC_URL") or f"http://{host}:{port}").rstrip("/")
@@ -282,6 +290,7 @@ def trigger_paths(
         device_model=device_model,
         rules_file=rules_file,
         action_timeout=action_timeout,
+        outbox_dir=_outbox_dir(env, root),
         inbound_hooks_file=inbound_hooks_file,
         webhook_history_file=webhook_history_file,
         webhook_state_file=private_dir / "webhook-state.json",

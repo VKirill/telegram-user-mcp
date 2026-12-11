@@ -153,6 +153,26 @@ class TriggerCommandsTests(unittest.TestCase):
             self.assertEqual(rc_fail, 1)
             self.assertIn("Schedule not found", err_buf.getvalue())
 
+    def test_listener_applies_edit_during_connection_before_start_actions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rules.json"
+            rule = {"name": "boot", "pattern": "hi", "argv": ["unused"], "on_start": True}
+            path.write_text(json.dumps([rule]))
+
+            async def connect(_paths, *, on_start, get_rules, **_):
+                path.write_text(json.dumps([dict(rule, enabled=False)]))
+                await on_start(mock.Mock())
+                self.assertFalse(get_rules()[0].enabled)
+                return 0
+
+            with (
+                mock.patch.dict(os.environ, {"TG_ROOT": tmp, "TG_TRIGGERS_FILE": str(path)}),
+                mock.patch("telegram_user_mcp.triggers.gateway.listen", new=connect),
+                mock.patch("telegram_user_mcp.triggers.services.fire") as fire,
+            ):
+                self.assertEqual(main([], launcher_dir=tmp), 0)
+                fire.assert_not_called()
+
     def test_listener_returns_1_on_user_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             rules_path = Path(tmp) / "rules.json"

@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 from telethon import events, types
 
@@ -77,14 +78,25 @@ class _FakeGatewayClient:
         cid = getattr(peer, "id", peer)
         min_id = int(kwargs.get("min_id") or 0)
         limit = kwargs.get("limit")
+        reverse = bool(kwargs.get("reverse", False))
+        msgs = list(self.messages.get(int(cid), []))
+        if reverse:
+            msgs = list(reversed(msgs))
         count = 0
-        for msg in self.messages.get(int(cid), []):
+        for msg in msgs:
             if msg.id <= min_id:
                 continue
             yield msg
             count += 1
             if limit is not None and count >= limit:
                 break
+
+    async def download_media(self, msg: Any, file: str) -> str:
+        target = Path(file)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = getattr(msg, "_payload", b"binary-attachment-bytes")
+        target.write_bytes(payload)
+        return str(target)
 
     async def __call__(self, request: Any) -> Any:
         return SimpleNamespace(filters=self.filters)
@@ -397,6 +409,134 @@ class TriggerGatewayTests(unittest.TestCase):
             exported = json.loads((job_dir / "result.json").read_text(encoding="utf-8"))
             self.assertEqual(exported["format"], EXPORT_FORMAT)
             self.assertEqual([m["id"] for m in exported["messages"]], [104, 105])
+
+    def test_incremental_export_retries_incomplete_rich_message(self) -> None:
+        fake = _FakeGatewayClient()
+        heading = types.PageBlockHeading1(text=types.TextPlain("Title"))
+        body = types.PageBlockParagraph(text=types.TextPlain("Missing paragraph"))
+        photo = types.Photo(id=1, access_hash=2, file_reference=b"", date=0, sizes=[], dc_id=1)
+        fake.messages[10] = [
+            SimpleNamespace(id=43, raw_text="later"),
+            SimpleNamespace(id=42, raw_text="", rich_message=types.RichMessage(
+                blocks=[heading], photos=[], documents=[], part=True,
+            )),
+            SimpleNamespace(id=41, raw_text="earlier"),
+        ]
+        full = SimpleNamespace(id=42, rich_message=types.RichMessage(
+            blocks=[heading, body], photos=[photo], documents=[],
+        ))
+        gateway = TriggerGateway(fake)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            _FakeGatewayClient, "__call__", side_effect=[OSError("offline"), SimpleNamespace(messages=[full])]
+        ):
+            first = asyncio.run(gateway.export_chat_incremental(
+                10, min_id=40, job_dir=Path(tmp) / "first", media="all",
+            ))
+            partial = json.loads(Path(first["result_path"]).read_text())
+            self.assertEqual(partial["summary"]["status"], "partial")
+            self.assertFalse(partial["summary"]["complete"])
+            self.assertEqual(first["checkpoint_id"], 41)
+            self.assertEqual([msg["id"] for msg in partial["messages"]], [41])
+
+            retry = asyncio.run(gateway.export_chat_incremental(
+                10, min_id=first["checkpoint_id"], job_dir=Path(tmp) / "retry", media="all",
+            ))
+            result = Path(retry["result_path"])
+            saved = json.loads(result.read_text())
+            self.assertTrue(saved["summary"]["complete"])
+            self.assertEqual(retry["checkpoint_id"], 43)
+            self.assertEqual([msg["id"] for msg in saved["messages"]], [42, 43])
+            rich = saved["messages"][0]
+            self.assertIn("Missing paragraph", rich["text"])
+            attachment = result.parent / rich["rich_files"][0]["path"]
+            self.assertEqual(attachment.read_bytes(), b"binary-attachment-bytes")
+
+    def test_incremental_export_downloads_media_when_requested(self) -> None:
+        fake = _FakeGatewayClient()
+        now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+        fake.entities[10] = SimpleNamespace(id=10, title="Media Chat", first_name="Media")
+        fake.messages[10] = [
+            SimpleNamespace(
+                id=201,
+                chat_id=10,
+                date=now,
+                sender_id=10,
+                raw_text="photo attached",
+                text="photo attached",
+                media=object(),
+                photo=object(),
+                gif=None,
+                video_note=None,
+                voice=None,
+                sticker=None,
+                video=None,
+                audio=None,
+                document=None,
+                file=SimpleNamespace(name="pic.jpg", ext=".jpg", size=23, mime_type="image/jpeg"),
+                grouped_id=None,
+                reply_to_msg_id=None,
+                edit_date=None,
+                reply_markup=None,
+                views=None,
+                forwards=None,
+                rich_message=None,
+                _payload=b"JPEG_BYTES_123456789012",
+            )
+        ]
+        gw = TriggerGateway(fake)
+        with tempfile.TemporaryDirectory() as tmp:
+            job_dir = Path(tmp) / "inc-media"
+            res = asyncio.run(
+                gw.export_chat_incremental(10, min_id=200, job_dir=job_dir, media="all")
+            )
+            self.assertEqual(res["count"], 1)
+            self.assertEqual(res["files"], 1)
+            self.assertEqual(res["max_id"], 201)
+            exported = json.loads((job_dir / "result.json").read_text(encoding="utf-8"))
+            rel_path = exported["messages"][0]["file"]["path"]
+            self.assertTrue(rel_path.startswith("files/photo/201_"))
+            self.assertEqual((job_dir / rel_path).read_bytes(), b"JPEG_BYTES_123456789012")
+
+            # Exercise the real exporter through the scheduler, not just an exception stub.
+            from telegram_user_mcp.infrastructure.config import trigger_paths
+            from telegram_user_mcp.triggers.models import RulesDocument
+            from telegram_user_mcp.triggers.services import ScheduleRunner
+
+            outbox = Path(tmp) / "custom-outbox"
+            paths = trigger_paths(tmp, environ={"TG_OUTBOX": str(outbox), "TG_WEBHOOK_ALLOW_HOSTS": "example.com"})
+            doc = RulesDocument.from_raw({"schedules": [{
+                "name": "photos", "kind": "incremental_export", "chat_ids": [10],
+                "interval_minutes": 15, "media": "all", "webhook": {"url": "https://example.com"},
+            }]})
+            runner = ScheduleRunner(doc, paths, gw, transport=lambda *_: 200)
+            for msg_id in (202, 203):
+                fake.messages[10].insert(0, SimpleNamespace(**{**vars(fake.messages[10][0]), "id": msg_id}))
+
+            download = fake.download_media
+
+            async def fail_second(msg: Any, file: str) -> str:
+                if msg.id == 202:
+                    raise OSError("offline attachment")
+                return await download(msg, file)
+
+            with mock.patch.object(fake, "download_media", fail_second):
+                first = asyncio.run(runner.run_schedule_once("photos", now=now))
+            first_job = first["payload"]["exports"][0]
+            self.assertEqual(first_job["file_errors"], 1)
+            self.assertEqual(runner.get_schedule_state("photos")["last_message_ids"], {"10": 201})
+            partial = Path(first_job["result_path"])
+            self.assertIn((outbox / "exports").resolve(), partial.resolve().parents)
+            data = json.loads(partial.read_text())
+            self.assertFalse(data["summary"]["complete"])
+            self.assertTrue((partial.parent / data["messages"][0]["file"]["path"]).is_file())
+
+            second = asyncio.run(runner.run_schedule_once("photos", now=now))
+            second_job = second["payload"]["exports"][0]
+            self.assertEqual(second_job["min_id"], 201)
+            self.assertEqual(second_job["files"], 2)
+            self.assertEqual(runner.get_schedule_state("photos")["last_message_ids"], {"10": 203})
+            self.assertNotEqual(second_job["result_path"], str(partial))
+            self.assertFalse((Path(tmp) / "outbox").exists())
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ from telegram_user_mcp.triggers.models import (
     TriggerRule,
     WebhookTarget,
     parse_rules_document,
+    redact_webhook_url,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -83,6 +84,70 @@ class TriggerRuleTests(unittest.TestCase):
             WebhookTarget.from_dict({"url": ""})
         with self.assertRaises(ValueError):
             WebhookTarget.from_dict({"url": "https://hooks.example.com/tg", "payload_mode": "raw"})
+
+        # Reserved headers and invalid/CRLF headers rejected at validation time
+        for bad_headers in (
+            {"Host": "evil.internal"},
+            {"host": "evil.internal"},
+            {"Content-Length": "10"},
+            {"Transfer-Encoding": "chunked"},
+            {"Connection": "close"},
+            {"Content-Type": "text/plain"},
+            {"": "empty"},
+            {"X-Test": "bad\r\nHeader: 1"},
+            {"X-Test": "bad\x00val"},
+            {"X-Test": "not latin-1: ☀"},
+            {"X-Test": "tab\tvalue"},
+        ):
+            with self.subTest(bad_headers=bad_headers):
+                with self.assertRaises(ValueError):
+                    WebhookTarget.from_dict(
+                        {"url": "https://hooks.example.com/tg", "headers": bad_headers}
+                    )
+
+        # Public serialization redacts headers, secret_env, query strings, fragments, and path tokens
+        secret_target = WebhookTarget.from_dict(
+            {
+                "url": "https://hooks.example.com/webhooks/12345/super-secret-token?api_key=XYZ#frag",
+                "secret_env": "OWNER_SECRET_ENV",
+                "headers": {"Authorization": "Bearer TOP_SECRET"},
+            }
+        )
+        pub = secret_target.to_public_dict()
+        self.assertNotIn("TOP_SECRET", str(pub))
+        self.assertNotIn("OWNER_SECRET_ENV", str(pub))
+        self.assertNotIn("XYZ", str(pub))
+        self.assertNotIn("super-secret-token", str(pub))
+        self.assertNotIn("frag", str(pub))
+        self.assertEqual(pub["headers"], {"Authorization": "[redacted]"})
+        self.assertTrue(pub["has_secret_env"])
+        self.assertEqual(
+            redact_webhook_url("https://hooks.example.com/alerts?token=abc#h"),
+            "https://hooks.example.com",
+        )
+        self.assertEqual(
+            redact_webhook_url("https://[::1]:8080/x/ab"),
+            "https://[::1]:8080",
+        )
+
+    def test_display_names_are_not_export_path_components(self) -> None:
+        for bad in ("", "bad\nname", "tab\tname"):
+            with self.assertRaises(ValueError):
+                TriggerRule.from_dict({"name": bad, "pattern": ".", "argv": ["true"]})
+        for name in ("Уведомления", "Мои уведомления"):
+            doc = RulesDocument.from_raw([{"name": name, "pattern": ".", "argv": ["true"]}])
+            self.assertEqual(doc.rules[0].name, name)
+        for bad_name in ("../escape", "/tmp/abs", "a/b", "a..b", "bad\nname", "with space", ""):
+            with self.subTest(bad_name=bad_name):
+                with self.assertRaises(ValueError):
+                    ScheduledRule.from_dict(
+                        {
+                            "name": bad_name,
+                            "kind": "incremental_export",
+                            "interval_minutes": 10,
+                            "webhook": {"url": "https://hooks.example.com/a"},
+                        }
+                    )
 
     def test_webhook_only_rules_and_optional_pattern(self) -> None:
         edit_rule = TriggerRule.from_dict(

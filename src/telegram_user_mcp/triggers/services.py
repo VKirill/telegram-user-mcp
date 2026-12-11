@@ -2,20 +2,26 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
+import hashlib
 import inspect
 import json
 import logging
 import os
 import signal
 import tempfile
+import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping
 from zoneinfo import ZoneInfo
 
+from ..export import new_job_id
 from ..infrastructure.config import TriggerPaths
 from ..infrastructure.errors import UserError
+from ..infrastructure.file_version import FileVersion, file_version, read_versioned_text
 from ..infrastructure.logging import get_logger
 from ..infrastructure.webhooks import deliver_webhook
 from .models import (
@@ -31,10 +37,14 @@ log = logging.getLogger("tg-triggers")
 _debug_log = get_logger(__name__)
 
 
+def load_rules_snapshot(path: str | Path) -> tuple[RulesDocument, FileVersion]:
+    raw_text, version = read_versioned_text(Path(path))
+    return parse_rules_document(raw_text), version
+
+
 def load_rules_document(path: str | Path) -> RulesDocument:
     """Load and validate a rules/schedules JSON document from disk."""
-    raw_text = Path(path).read_text(encoding="utf-8")
-    return parse_rules_document(raw_text)
+    return load_rules_snapshot(path)[0]
 
 
 def load_rules(path: str | Path) -> list[TriggerRule]:
@@ -143,7 +153,7 @@ async def _run_argv(
 
 
 class RuleEngine:
-    """Evaluates realtime events against trigger rules with folder caching, cooldown, debounce, and webhooks."""
+    """Evaluates realtime events against trigger rules with folder filtering, cooldown, debounce, and webhooks."""
 
     def __init__(
         self,
@@ -161,8 +171,8 @@ class RuleEngine:
         self._transport = transport
         self._sleep_fn = sleep_fn
         self._now_fn = now_fn
-        self._folder_cache: dict[str, set[int]] = {}
         self._last_fired: dict[str, float] = {}
+        self._revoked = {rule: threading.Event() for rule in document.rules if rule.enabled}
         self._debounce_seq: dict[str, int] = {}
         self._debounce_tasks: dict[str, asyncio.Task[Any]] = {}
 
@@ -182,13 +192,17 @@ class RuleEngine:
         return self._document.schedules
 
     def update_document(self, document: RulesDocument) -> None:
-        """Atomically replace the active rules document and invalidate folder cache."""
+        """Revoke outstanding work only for rules removed, disabled, or changed."""
+        active = {rule for rule in document.rules if rule.enabled}
+        for rule in self._revoked.keys() - active:
+            self._revoked.pop(rule).set()
+            task = self._debounce_tasks.pop(rule.name, None)
+            if task is not None:
+                task.cancel()
+            _debug_log.debug("revoked pending deliveries rule=%s", rule.name)
+        for rule in active - self._revoked.keys():
+            self._revoked[rule] = threading.Event()
         self._document = document
-        self._folder_cache.clear()
-
-    def invalidate_folder_cache(self) -> None:
-        """Clear cached folder-to-chat-ID mappings."""
-        self._folder_cache.clear()
 
     def _is_in_cooldown(self, rule: TriggerRule) -> bool:
         if rule.cooldown_seconds <= 0:
@@ -199,44 +213,46 @@ class RuleEngine:
         return (self._now_fn() - last) < rule.cooldown_seconds
 
     async def _resolve_folder_async(self, folder: str) -> set[int]:
-        if folder in self._folder_cache:
-            return self._folder_cache[folder]
         if self._resolve_folder_fn is None:
             return set()
         try:
             result = self._resolve_folder_fn(folder)
             if inspect.isawaitable(result):
                 result = await result
-            resolved = {int(x) for x in result}
-        except (UserError, ValueError, OSError) as exc:
+            return {int(x) for x in result}
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
             log.warning("folder resolve failed folder=%s error=%s", folder, type(exc).__name__)
-            resolved = set()
-        self._folder_cache[folder] = resolved
-        return resolved
+            return set()
 
-    def _resolve_folder_sync(self, folder: str) -> set[int]:
-        if folder in self._folder_cache:
-            return self._folder_cache[folder]
-        if self._resolve_folder_fn is None:
-            return set()
-        result = self._resolve_folder_fn(folder)
-        if inspect.isawaitable(result):
-            close_fn = getattr(result, "close", None)
-            if callable(close_fn):
-                close_fn()
-            _debug_log.debug("async folder resolver skipped in sync match_event folder=%s", folder)
-            return set()
-        resolved = {int(x) for x in result}
-        self._folder_cache[folder] = resolved
-        return resolved
+    def _event_folders(self, event: TriggerEvent) -> set[str]:
+        return {r.folder for r in self.rules if r.folder is not None
+                and r.enabled and event.event_type in r.events}
 
     def match_event(self, event: TriggerEvent) -> list[TriggerRule]:
-        """Synchronously match an event against active rules (excluding rules in cooldown)."""
+        """Match synchronously for offline simulation, without reusing permissions."""
+        folders = {}
+        for folder in self._event_folders(event):
+            if self._resolve_folder_fn is None:
+                break
+            try:
+                result = self._resolve_folder_fn(folder)
+                if inspect.isawaitable(result):
+                    if inspect.iscoroutine(result):
+                        result.close()
+                    continue
+                folders[folder] = {int(x) for x in result}
+            except Exception as exc:
+                log.warning("folder resolve failed folder=%s error=%s", folder, type(exc).__name__)
+        return self._match_event(event, folders)
+
+    def _match_event(self, event: TriggerEvent, folders: dict[str, set[int]]) -> list[TriggerRule]:
         hits: list[TriggerRule] = []
         for rule in self._document.rules:
             if not rule.enabled or event.event_type not in rule.events:
                 continue
-            folder_ids = self._resolve_folder_sync(rule.folder) if rule.folder is not None else None
+            folder_ids = folders.get(rule.folder) if rule.folder is not None else None
             if not rule.matches_event(event, folder_chat_ids=folder_ids):
                 continue
             if self._is_in_cooldown(rule):
@@ -246,11 +262,9 @@ class RuleEngine:
         return hits
 
     async def match_event_async(self, event: TriggerEvent) -> list[TriggerRule]:
-        """Resolve any uncached folders asynchronously and return matching rules."""
-        for rule in self._document.rules:
-            if rule.enabled and event.event_type in rule.events and rule.folder is not None:
-                await self._resolve_folder_async(rule.folder)
-        return self.match_event(event)
+        """Share fresh membership only between rules matching this one event."""
+        folders = {f: await self._resolve_folder_async(f) for f in self._event_folders(event)}
+        return self._match_event(event, folders)
 
     def build_webhook_payload(self, rule: TriggerRule, event: TriggerEvent) -> dict[str, Any]:
         """Construct the webhook JSON payload respecting the rule's payload_mode."""
@@ -279,6 +293,11 @@ class RuleEngine:
 
     async def dispatch_rule(self, rule: TriggerRule, event: TriggerEvent) -> dict[str, Any]:
         """Apply debounce/cooldown and dispatch argv and/or webhook actions for a matched rule."""
+        revoked = self._revoked.get(rule)
+        stale = {"rule": rule.name, "event": event.event_type, "suppressed": "rule_changed"}
+        if revoked is None:
+            return stale
+
         if rule.debounce_seconds > 0:
             seq = self._debounce_seq.get(rule.name, 0) + 1
             self._debounce_seq[rule.name] = seq
@@ -291,6 +310,8 @@ class RuleEngine:
             try:
                 await asyncio.sleep(rule.debounce_seconds)
             except asyncio.CancelledError:
+                if revoked.is_set():
+                    return stale
                 if self._debounce_seq.get(rule.name) != seq:
                     _debug_log.debug("suppressed rule=%s reason=debounce", rule.name)
                     return {"rule": rule.name, "event": event.event_type, "suppressed": "debounce"}
@@ -305,6 +326,12 @@ class RuleEngine:
             _debug_log.debug("suppressed rule=%s reason=cooldown", rule.name)
             return {"rule": rule.name, "event": event.event_type, "suppressed": "cooldown"}
 
+        if rule.folder is not None and rule.debounce_seconds > 0:
+            if event.chat_id not in await self._resolve_folder_async(rule.folder):
+                return {"rule": rule.name, "event": event.event_type, "suppressed": "folder"}
+
+        if revoked.is_set():
+            return stale
         self._last_fired[rule.name] = self._now_fn()
 
         argv_dispatched = False
@@ -321,6 +348,12 @@ class RuleEngine:
 
         webhook_result: dict[str, Any] | None = None
         if rule.webhook is not None:
+            # An owner command may have run for minutes since the match.
+            if argv_dispatched and rule.folder is not None and event.chat_id is not None:
+                if event.chat_id not in await self._resolve_folder_async(rule.folder):
+                    return {"rule": rule.name, "event": event.event_type, "argv": True, "suppressed": "folder"}
+            if revoked.is_set():
+                return {**stale, "argv": argv_dispatched}
             wh = rule.webhook
             secret = _resolve_webhook_secret(wh, self._paths)
             payload = self.build_webhook_payload(rule, event)
@@ -334,6 +367,7 @@ class RuleEngine:
                 "history_limit": self._paths.webhook.history_limit,
                 "rule_name": rule.name,
                 "transport": self._transport,
+                "cancelled": revoked.is_set,
             }
             if self._sleep_fn is not None:
                 kwargs["sleep_fn"] = self._sleep_fn
@@ -396,6 +430,22 @@ def _parse_iso_datetime(value: Any) -> datetime | None:
     return None
 
 
+@contextmanager
+def _schedule_lock(path: Path, *, wait: bool = True) -> Iterator[bool]:
+    """Lock a stable sidecar inode; closing its descriptor releases the lock."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+    finally:
+        os.close(fd)
+
+
 class ScheduleRunner:
     """Executes Level 2 scheduled digests, stale-chat alerts, and incremental exports."""
 
@@ -407,17 +457,20 @@ class ScheduleRunner:
         *,
         transport: Callable[..., Any] | None = None,
         sleep_fn: Callable[[float], None] | None = None,
-        export_root: Path | None = None,
     ) -> None:
         self._document = document
         self._paths = paths
         self._gateway = gateway
         self._transport = transport
         self._sleep_fn = sleep_fn
-        self._export_root = export_root
+        self._running: dict[ScheduledRule, threading.Event] = {}
 
     def update_document(self, document: RulesDocument) -> None:
-        """Replace the active rules document after a hot-reload."""
+        """Revoke runs whose schedule is no longer active, even if later restored."""
+        active = {schedule for schedule in document.schedules if schedule.enabled}
+        for schedule in self._running.keys() - active:
+            self._running[schedule].set()
+            _debug_log.debug("revoked pending delivery schedule=%s", schedule.name)
         self._document = document
 
     def _state_path(self) -> Path:
@@ -506,6 +559,7 @@ class ScheduleRunner:
         self,
         schedule: ScheduledRule,
         payload: Mapping[str, Any],
+        revoked: threading.Event,
     ) -> dict[str, Any]:
         argv_res: dict[str, Any] | None = None
         if schedule.argv:
@@ -533,6 +587,7 @@ class ScheduleRunner:
                 "history_limit": self._paths.webhook.history_limit,
                 "rule_name": schedule.name,
                 "transport": self._transport,
+                "cancelled": revoked.is_set,
             }
             if self._sleep_fn is not None:
                 kwargs["sleep_fn"] = self._sleep_fn
@@ -668,14 +723,24 @@ class ScheduleRunner:
     ) -> tuple[dict[str, Any], bool]:
         chat_ids = await self._resolve_target_chat_ids(schedule)
         last_ids = dict(entry.get("last_message_ids") or {})
-        base_dir = self._export_root or (self._paths.root / "outbox" / "exports")
-        stamp = now_utc.strftime("%Y%m%d-%H%M%S")
+        assert self._paths.outbox_dir is not None
+        outbox = self._paths.outbox_dir.resolve()
+        base_dir = (outbox / "exports").resolve()
+        if outbox not in base_dir.parents:
+            raise UserError("Exports directory escapes configured outbox", code="EXPORT_PATH_ESCAPE")
+        stamp = new_job_id(now_utc)
 
         exports: list[dict[str, Any]] = []
         total_exported = 0
+        total_files = 0
         for cid in chat_ids:
             min_id = int(last_ids.get(str(cid), 0))
-            job_dir = base_dir / f"{schedule.name}-{cid}-{stamp}"
+            job_dir = (base_dir / f"{schedule.name}-{cid}-{stamp}").resolve()
+            if job_dir == base_dir or not job_dir.is_relative_to(base_dir):
+                raise UserError(
+                    f"Incremental export path escapes exports directory for schedule {schedule.name!r}",
+                    code="EXPORT_PATH_ESCAPE",
+                )
             res = await self._gateway.export_chat_incremental(
                 cid,
                 min_id=min_id,
@@ -683,16 +748,23 @@ class ScheduleRunner:
                 media=schedule.media,
             )
             count = int(res.get("count") or 0)
+            files_count = int(res.get("files") or 0)
             max_id = int(res.get("max_id") or min_id)
-            if count > 0 and max_id > min_id:
-                last_ids[str(cid)] = max_id
+            file_errors = int(res.get("file_errors") or 0)
+            checkpoint = int(res.get("checkpoint_id", min_id if file_errors else max_id))
+            if count > 0 and min_id < checkpoint <= max_id:
+                last_ids[str(cid)] = checkpoint
             total_exported += count
+            total_files += files_count
             exports.append(
                 {
                     "chat_id": cid,
                     "min_id": min_id,
                     "max_id": max_id,
+                    "checkpoint_id": checkpoint,
+                    "file_errors": file_errors,
                     "count": count,
+                    "files": files_count,
                     "result_path": res.get("result_path"),
                 }
             )
@@ -703,6 +775,7 @@ class ScheduleRunner:
             "kind": schedule.kind,
             "generated_at": now_utc.isoformat(),
             "total_messages": total_exported,
+            "total_files": total_files,
             "exports": exports,
         }
         return payload, total_exported > 0
@@ -712,6 +785,7 @@ class ScheduleRunner:
         name: str,
         *,
         now: datetime | None = None,
+        only_if_due: bool = False,
     ) -> dict[str, Any]:
         """Run one named schedule immediately, update persisted watermarks, and deliver actions."""
         schedule = next((s for s in self._document.schedules if s.name == name), None)
@@ -719,9 +793,26 @@ class ScheduleRunner:
             raise UserError(f"Schedule not found: {name}")
 
         now_utc = _parse_iso_datetime(now) or datetime.now(timezone.utc)
-        state = self._load_state()
-        schedules_state = state.setdefault("schedules", {})
-        entry = dict(schedules_state.get(schedule.name) or {})
+        state_path = self._state_path()
+        key = hashlib.sha256(name.encode()).hexdigest()
+        with _schedule_lock(state_path.with_suffix(f".{key}.lock"), wait=False) as acquired:
+            if not acquired:
+                return {"schedule": name, "dispatched": False, "skipped": "already_running"}
+            if only_if_due and not self.is_due(schedule, now=now_utc):
+                return {"schedule": name, "dispatched": False, "skipped": "not_due"}
+            if not schedule.enabled:
+                return {"schedule": name, "dispatched": False, "skipped": "disabled"}
+            revoked = self._running[schedule] = threading.Event()
+            try:
+                return await self._run_locked(schedule, now_utc, revoked)
+            finally:
+                # Cancelling the coroutine doesn't stop a delivery thread in backoff.
+                self._running.pop(schedule).set()
+
+    async def _run_locked(
+        self, schedule: ScheduledRule, now_utc: datetime, revoked: threading.Event,
+    ) -> dict[str, Any]:
+        entry = self.get_schedule_state(schedule.name)
 
         if schedule.kind == "daily_digest":
             payload, should_dispatch = await self._run_daily_digest(schedule, now_utc, entry)
@@ -732,13 +823,18 @@ class ScheduleRunner:
         else:
             raise UserError(f"Unsupported schedule kind: {schedule.kind}")
 
+        if revoked.is_set():
+            return {"schedule": schedule.name, "dispatched": False, "skipped": "schedule_changed"}
+
         entry["last_run"] = now_utc.isoformat()
-        schedules_state[schedule.name] = entry
-        self._save_state(state)
+        with _schedule_lock(self._state_path().with_suffix(".lock")):
+            state = self._load_state()
+            state["schedules"][schedule.name] = entry
+            self._save_state(state)
 
         delivery: dict[str, Any] = {"argv": None, "webhook": None}
         if should_dispatch:
-            delivery = await self._deliver_schedule(schedule, payload)
+            delivery = await self._deliver_schedule(schedule, payload, revoked)
 
         log.info(
             "schedule name=%s kind=%s dispatched=%s",
@@ -761,8 +857,12 @@ class ScheduleRunner:
         for schedule in self._document.schedules:
             if self.is_due(schedule, now=now_utc):
                 try:
-                    results.append(await self.run_schedule_once(schedule.name, now=now_utc))
-                except (UserError, OSError, ValueError) as exc:
+                    result = await self.run_schedule_once(schedule.name, now=now_utc, only_if_due=True)
+                    if "skipped" not in result:
+                        results.append(result)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
                     log.error(
                         "schedule failed name=%s error=%s",
                         schedule.name,
@@ -771,24 +871,25 @@ class ScheduleRunner:
         return results
 
 
-def _file_sig(path: Path) -> tuple[int, int] | None:
+def _reload_rules_snapshot(path: Path) -> tuple[RulesDocument, FileVersion] | None:
     try:
-        st = path.stat()
-    except OSError:
+        return load_rules_snapshot(path)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        log.warning("reload failed path=%s error=%s; keeping previous rules", path, type(exc).__name__)
         return None
-    return (st.st_mtime_ns, st.st_size)
 
 
 async def watch_rules_file(
     path: str | Path,
     on_reload: Callable[[RulesDocument], Any],
     *,
+    initial_version: FileVersion,
     interval: float = 2.0,
     stop_event: asyncio.Event | None = None,
 ) -> None:
     """Poll ``path`` for mtime/size changes (and SIGHUP) and reload validated RulesDocument."""
     target = Path(path)
-    last_sig = _file_sig(target)
+    last_sig = initial_version
     reload_now = asyncio.Event()
     local_stop = stop_event or asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -823,20 +924,15 @@ async def watch_rules_file(
             if forced:
                 reload_now.clear()
 
-            sig = _file_sig(target)
+            sig = file_version(target)
             if not forced and sig == last_sig:
                 continue
 
-            last_sig = sig
-            try:
-                doc = load_rules_document(target)
-            except (OSError, json.JSONDecodeError, ValueError, TypeError, KeyError) as exc:
-                log.warning(
-                    "reload failed path=%s error=%s; keeping previous rules",
-                    target,
-                    type(exc).__name__,
-                )
+            snapshot = _reload_rules_snapshot(target)
+            if snapshot is None:
+                last_sig = sig
                 continue
+            doc, last_sig = snapshot
 
             callback_res = on_reload(doc)
             if inspect.isawaitable(callback_res):
@@ -856,16 +952,12 @@ async def watch_rules_file(
 
 async def run_listener(
     paths: TriggerPaths,
-    rules: RulesDocument | Sequence[TriggerRule],
+    doc: RulesDocument,
+    version: FileVersion,
 ) -> int:
     """Start the Telegram trigger listener using the trigger gateway."""
     from . import gateway
 
-    doc = (
-        rules
-        if isinstance(rules, RulesDocument)
-        else RulesDocument(rules=tuple(rules), schedules=())
-    )
     engine = RuleEngine(doc, paths)
 
     async def _on_event(gw: gateway.TriggerGateway, event: TriggerEvent) -> None:
@@ -876,6 +968,13 @@ async def run_listener(
             asyncio.create_task(engine.dispatch_rule(rule, event))
 
     async def _on_start(gw: gateway.TriggerGateway) -> None:
+        nonlocal version
+        if file_version(paths.rules_file) != version:
+            snapshot = _reload_rules_snapshot(paths.rules_file)
+            if snapshot is not None:
+                current_doc, version = snapshot
+                engine.update_document(current_doc)
+                _debug_log.debug("reloaded rules changed during listener startup")
         if engine._resolve_folder_fn is None:
             engine._resolve_folder_fn = gw.resolve_folder_chat_ids
         for rule in engine.rules:
@@ -893,14 +992,19 @@ async def run_listener(
 
         async def _scheduler_loop() -> None:
             while not stop_event.is_set():
-                await runner.run_due()
+                try:
+                    await runner.run_due()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log.error("scheduler tick failed error=%s", type(exc).__name__)
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=30.0)
                 except asyncio.TimeoutError:
                     continue
 
         await asyncio.gather(
-            watch_rules_file(paths.rules_file, _handle_reload, stop_event=stop_event),
+            watch_rules_file(paths.rules_file, _handle_reload, initial_version=version, stop_event=stop_event),
             _scheduler_loop(),
         )
 

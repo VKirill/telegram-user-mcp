@@ -6,12 +6,80 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from .config import ServerConfig
 from .logging import get_logger
 
 logger = get_logger(__name__)
+
+
+def opt_bool(args: Mapping[str, Any], key: str, *, default: bool = False) -> bool:
+    """Return a strict boolean argument value, rejecting strings like 'false' or numbers."""
+    val = args.get(key)
+    if val is None:
+        return default
+    if not isinstance(val, bool):
+        raise ValueError(f"{key} must be a boolean (true or false)")
+    return val
+
+
+def opt_list(args: Mapping[str, Any], key: str, *, required: bool = False) -> list[Any]:
+    """Return a list argument value, rejecting non-array types such as strings."""
+    if key not in args or args[key] is None:
+        if required:
+            raise KeyError(key)
+        return []
+    val = args[key]
+    if not isinstance(val, list):
+        raise ValueError(f"{key} must be an array")
+    return val
+
+
+def validate_tool_args(schema: Mapping[str, Any], args: Any) -> None:
+    """Validate top-level MCP tool arguments against the declared JSON schema types."""
+    if not isinstance(args, Mapping):
+        raise ValueError("Tool arguments must be a JSON object")
+    properties = schema.get("properties")
+    if not isinstance(properties, Mapping):
+        return
+    for key, prop in properties.items():
+        if key not in args or args[key] is None or not isinstance(prop, Mapping):
+            continue
+        val = args[key]
+        expected = prop.get("type")
+        if expected == "boolean":
+            if not isinstance(val, bool):
+                raise ValueError(f"{key} must be a boolean (true or false)")
+        elif expected == "array":
+            if not isinstance(val, list):
+                raise ValueError(f"{key} must be an array")
+        elif expected == "object":
+            if not isinstance(val, Mapping):
+                raise ValueError(f"{key} must be a JSON object")
+        elif expected == "integer":
+            if isinstance(val, bool):
+                raise ValueError(f"{key} must be an integer")
+            if isinstance(val, float):
+                raise ValueError(f"{key} must be an integer")
+            if not isinstance(val, int):
+                try:
+                    int(val)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"{key} must be an integer") from exc
+        elif expected == "number":
+            if isinstance(val, bool):
+                raise ValueError(f"{key} must be a number")
+            if not isinstance(val, (int, float)):
+                try:
+                    float(val)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"{key} must be a number") from exc
+        elif expected == "string":
+            if key == "media" and isinstance(val, list):
+                continue
+            if not isinstance(val, str):
+                raise ValueError(f"{key} must be a string")
 
 
 @dataclass(frozen=True)

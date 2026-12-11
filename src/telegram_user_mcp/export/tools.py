@@ -9,11 +9,11 @@ from pathlib import Path
 from typing import Any
 
 from telegram_user_mcp.export.models import JOB_RE, new_job_id
-from telegram_user_mcp.infrastructure.client_process import ToolContext, ToolSpec
+from telegram_user_mcp.infrastructure.client_process import ToolContext, ToolSpec, opt_bool
 from telegram_user_mcp.infrastructure.errors import UserError
 from telegram_user_mcp.infrastructure.logging import get_logger
 from telegram_user_mcp.infrastructure.outbox import ttl_seconds
-from telegram_user_mcp.infrastructure.webhooks import validate_webhook_url
+from telegram_user_mcp.infrastructure.webhooks import public_delivery_record, validate_webhook_url
 
 _logger = get_logger(__name__)
 
@@ -78,6 +78,8 @@ class ExportJobs:
                     state[f"{key}_path"] = str(job_dir / state[key])
                 else:
                     state[f"{key}_url"] = f"{self._ctx.config.files_url}/{rel}/{state[key]}"
+        if isinstance(state.get("webhook_delivery"), dict):
+            state["webhook_delivery"] = public_delivery_record(state["webhook_delivery"])
         state.pop("pid", None)
         return state
 
@@ -108,11 +110,11 @@ class ExportJobs:
             argv += ["--after", a["after"]]
         if a.get("before"):
             argv += ["--before", a["before"]]
-        if a.get("archive") is False:
+        if not opt_bool(a, "archive", default=True):
             argv.append("--no-archive")
-        if a.get("keep_files"):
+        if opt_bool(a, "keep_files"):
             argv.append("--keep-files")
-        if a.get("transcribe"):
+        if opt_bool(a, "transcribe"):
             argv.append("--transcribe")
         if webhook_url is not None:
             argv += ["--webhook-url", webhook_url]

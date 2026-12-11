@@ -407,7 +407,7 @@ def validate_webapp_request(
 
     if clean_url is not None:
         parsed = urlparse(clean_url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise UserError("Mini App url must be an http(s) URL")
 
     if mode == "app":

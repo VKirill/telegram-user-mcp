@@ -9,16 +9,18 @@ import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Mapping
 
 from telegram_user_mcp.export.gateway import chat_record, export_record, media_kind
-from telegram_user_mcp.export.models import EXPORT_FORMAT
-from telegram_user_mcp.files import media_ext, rich_media, safe_name
+from telegram_user_mcp.export.models import EXPORT_FORMAT, media_filter
+from telegram_user_mcp.files import FilesGateway, media_ext, rich_media, safe_name
 from telegram_user_mcp.infrastructure.config import WebhookConfig
 from telegram_user_mcp.infrastructure.errors import UserError
 from telegram_user_mcp.infrastructure.logging import get_logger
 from telegram_user_mcp.infrastructure.telegram.rpc_errors import flood_wait_seconds
 from telegram_user_mcp.infrastructure.webhooks import deliver_webhook
+from telegram_user_mcp.messaging import MessagesGateway
 
 log = get_logger(__name__)
 
@@ -430,3 +432,123 @@ class ExportService:
         )
         log.warning("export failed error=%s", error)
         return self.job.state
+
+
+async def run_incremental_export(
+    client: Any,
+    chat_id: int,
+    *,
+    min_id: int = 0,
+    job_dir: Path,
+    media: str = "none",
+    max_file_mb: int = 0,
+) -> dict[str, Any]:
+    """Stream messages newer than ``min_id`` into ``job_dir`` using standard export media handling."""
+    kinds = media_filter(media)
+    msg_gw = MessagesGateway(client)
+    files_gw = FilesGateway(client)
+    peer, _, _ = await msg_gw.resolve(str(chat_id))
+    entity = await msg_gw.get_entity(peer)
+    title = getattr(entity, "title", None) or getattr(entity, "first_name", None)
+
+    export_args = SimpleNamespace(max_file_mb=max_file_mb)
+    job: ExportJob | None = None
+    svc: ExportService | None = None
+    count = 0
+    max_id = checkpoint_id = min_id
+    complete = True
+
+    try:
+        async for m in msg_gw.iter_messages(peer, min_id=min_id, reverse=True):
+            if isinstance(m.id, int) and m.id <= min_id:
+                continue
+            if job is None:
+                job = ExportJob(job_dir)
+                svc = ExportService(msg_gw, files_gw, job)
+                job.open(
+                    {
+                        "format": EXPORT_FORMAT,
+                        "chat_id": int(chat_id),
+                        "title": title,
+                        "min_id": min_id,
+                        "media": media,
+                    }
+                )
+            assert svc is not None
+            await msg_gw.complete_rich(peer, m)
+            if getattr(getattr(m, "rich_message", None), "part", False):
+                log.warning("Incremental export paused: full rich message unavailable")
+                complete = False
+                break
+            kind = media_kind(m)
+            record = export_record(m, kind)
+            if kind in kinds and getattr(m, "file", None):
+                record["file"].update(await svc._export_file(m, kind, export_args))
+            rich_files = [(k, x) for k, x in rich_media(m) if k in kinds]
+            if rich_files:
+                record["rich_files"] = [
+                    await svc._export_rich_file(m, i, k, x, export_args)
+                    for i, (k, x) in enumerate(rich_files, 1)
+                ]
+            job.add(record)
+            count += 1
+            if isinstance(m.id, int) and m.id > max_id:
+                max_id = m.id
+            if job.state["file_errors"]:
+                complete = False
+                break  # Retry this message from the last fully saved ID next run.
+            checkpoint_id = max_id
+    except Exception as exc:
+        if job is not None:
+            job.close(
+                {
+                    "messages": count,
+                    "files": job.state["files"],
+                    "bytes": job.state["bytes"],
+                    "files_skipped": job.state["files_skipped"],
+                    "file_errors": job.state["file_errors"],
+                    "min_id": min_id,
+                    "max_id": max_id,
+                    "status": "failed",
+                    "error": _format_error(exc),
+                    "complete": False,
+                }
+            )
+        raise
+
+    if job is None:
+        return {
+            "chat_id": int(chat_id),
+            "min_id": min_id,
+            "max_id": min_id,
+            "count": 0,
+            "files": 0,
+            "bytes": 0,
+            "file_errors": 0,
+            "result_path": None,
+        }
+
+    summary = {
+        "messages": count,
+        "files": job.state["files"],
+        "bytes": job.state["bytes"],
+        "files_skipped": job.state["files_skipped"],
+        "file_errors": job.state["file_errors"],
+        "min_id": min_id,
+        "max_id": max_id,
+        "checkpoint_id": checkpoint_id,
+        "status": "done" if complete else "partial",
+        "complete": complete,
+    }
+    job.close(summary)
+    return {
+        "chat_id": int(chat_id),
+        "min_id": min_id,
+        "max_id": max_id,
+        "count": count,
+        "checkpoint_id": checkpoint_id,
+        "files": job.state["files"],
+        "bytes": job.state["bytes"],
+        "file_errors": job.state["file_errors"],
+        "result_path": str(job.dir / "result.json"),
+    }

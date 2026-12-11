@@ -489,9 +489,70 @@ class MessagesGateway:
             )
         )
 
+    def is_channel_peer(self, peer) -> bool:
+        return isinstance(
+            peer,
+            (
+                types.InputPeerChannel,
+                types.InputPeerChannelFromMessage,
+                types.InputChannel,
+                types.Channel,
+                types.PeerChannel,
+            ),
+        )
+
+    async def verify_messages_in_peer(self, peer, message_ids) -> None:
+        """Verify that every message ID exists in ``peer`` before deleting anything."""
+        ids = [int(mid) for mid in message_ids]
+        fetched = await self._client.get_messages(peer, ids=ids)
+        if fetched is None:
+            items = []
+        elif isinstance(fetched, (list, tuple)):
+            items = list(fetched)
+        else:
+            items = [fetched]
+
+        expected_peer_id: int | None = None
+        if not isinstance(peer, types.InputPeerSelf):
+            try:
+                expected_peer_id = utils.get_peer_id(peer)
+            except (TypeError, ValueError):
+                expected_peer_id = None
+
+        found_ids: set[int] = set()
+        for msg in items:
+            if msg is None or isinstance(msg, types.MessageEmpty):
+                continue
+            msg_id = getattr(msg, 'id', None)
+            if not isinstance(msg_id, int):
+                continue
+            if expected_peer_id is not None:
+                msg_chat_id = getattr(msg, 'chat_id', None)
+                if msg_chat_id is None and getattr(msg, 'peer_id', None) is not None:
+                    try:
+                        msg_chat_id = utils.get_peer_id(msg.peer_id)
+                    except (TypeError, ValueError):
+                        msg_chat_id = None
+                if msg_chat_id is not None and int(msg_chat_id) != int(expected_peer_id):
+                    continue
+            found_ids.add(msg_id)
+
+        missing = [mid for mid in ids if mid not in found_ids]
+        if missing:
+            missing_str = ', '.join(str(m) for m in missing)
+            raise UserError(
+                f'Message IDs do not belong to the target chat or were not found: {missing_str}'
+            )
+
     async def delete_messages(self, peer, message_ids, *, revoke=True):
-        log.debug('delete_messages count=%d revoke=%s', len(message_ids), revoke)
-        return await self._client.delete_messages(peer, list(message_ids), revoke=revoke)
+        ids = [int(mid) for mid in message_ids]
+        if not revoke and self.is_channel_peer(peer):
+            raise UserError(
+                'revoke=false (delete for self only) is not supported in channels or supergroups'
+            )
+        await self.verify_messages_in_peer(peer, ids)
+        log.debug('delete_messages count=%d revoke=%s', len(ids), revoke)
+        return await self._client.delete_messages(peer, ids, revoke=revoke)
 
     async def pin_message(self, peer, message_id, *, notify=False, pm_oneside=False):
         log.debug('pin_message id=%d', message_id)

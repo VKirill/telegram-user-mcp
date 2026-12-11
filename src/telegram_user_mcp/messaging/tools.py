@@ -4,12 +4,17 @@ from __future__ import annotations
 import json
 from typing import Any, Callable
 
-from telegram_user_mcp.infrastructure.client_process import ToolContext, ToolSpec
+from telegram_user_mcp.infrastructure.client_process import (
+    ToolContext,
+    ToolSpec,
+    opt_bool,
+    opt_list,
+)
 from telegram_user_mcp.infrastructure.errors import UserError
 from telegram_user_mcp.infrastructure.logging import get_logger
 from telegram_user_mcp.infrastructure.webhooks import deliver_webhook, validate_webhook_url
 
-from .models import WEBAPP_MODES, WEBAPP_PLATFORMS
+from .models import MAX_MESSAGE_IDS, WEBAPP_MODES, WEBAPP_PLATFORMS
 
 _logger = get_logger(__name__)
 _TRANSCRIBE_TIMEOUT = 150
@@ -47,6 +52,15 @@ def _rich_props(extra: dict[str, Any]) -> dict[str, Any]:
     return props
 
 
+def _message_ids_arg(a: dict[str, Any]) -> str:
+    ids = opt_list(a, "message_ids", required=True)
+    if not 1 <= len(ids) <= MAX_MESSAGE_IDS:
+        raise ValueError(f"message_ids must contain between 1 and {MAX_MESSAGE_IDS} items")
+    if any(type(mid) is not int or mid <= 0 for mid in ids):
+        raise ValueError("message_ids must contain only positive integers")
+    return ",".join(map(str, ids))
+
+
 def _click_argv(a: dict[str, Any]) -> list[str]:
     has_text, has_pos = a.get("text") is not None, a.get("position") is not None
     if has_text == has_pos:
@@ -61,12 +75,12 @@ def _click_argv(a: dict[str, Any]) -> list[str]:
         argv += ["--share", a["share"]]
     if a.get("wait") is not None:
         argv += ["--wait", str(float(a["wait"]))]
-    return argv + (["--execute"] if a.get("execute") else [])
+    return argv + (["--execute"] if opt_bool(a, "execute") else [])
 
 
 def _poll_vote_argv(a: dict[str, Any]) -> list[str]:
-    indices = a.get("option_indices") or []
-    texts = a.get("option_texts") or []
+    indices = opt_list(a, "option_indices")
+    texts = opt_list(a, "option_texts")
     if not indices and not texts:
         raise ValueError("Pass option_indices or option_texts to vote")
     argv = ["poll-vote", a["target"], "--message-id", str(int(a["message_id"]))]
@@ -74,7 +88,7 @@ def _poll_vote_argv(a: dict[str, Any]) -> list[str]:
         argv += ["--option-index", str(int(idx))]
     for txt in texts:
         argv += ["--option-text", txt]
-    return argv + (["--execute"] if a.get("execute") else [])
+    return argv + (["--execute"] if opt_bool(a, "execute") else [])
 
 
 def _transcribe_argv(a: dict[str, Any]) -> list[str]:
@@ -210,12 +224,12 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
                 "required": ["target", "text"],
             },
             argv=lambda a: ["send", a["target"], "--text", a["text"]]
-            + (["--silent"] if a.get("silent") else [])
+            + (["--silent"] if opt_bool(a, "silent") else [])
             + (["--at", a["at"]] if a.get("at") else [])
             + (["--repeat", a["repeat"]] if a.get("repeat") else [])
-            + (["--protect"] if a.get("protect") else [])
+            + (["--protect"] if opt_bool(a, "protect") else [])
             + (["--reply-to", str(int(a["reply_to"]))] if a.get("reply_to") else [])
-            + (["--execute"] if a.get("execute") else []),
+            + (["--execute"] if opt_bool(a, "execute") else []),
             timeout=120,
         ),
         ToolSpec(
@@ -245,9 +259,9 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
                 "required": ["target", "ids"],
             },
             argv=lambda a: ["unschedule", a["target"]]
-            + [x for i in a["ids"] for x in ("--id", str(int(i)))]
-            + (["--send-now"] if a.get("send_now") else [])
-            + (["--execute"] if a.get("execute") else []),
+            + [x for i in opt_list(a, "ids", required=True) for x in ("--id", str(int(i)))]
+            + (["--send-now"] if opt_bool(a, "send_now") else [])
+            + (["--execute"] if opt_bool(a, "execute") else []),
         ),
         ToolSpec(
             name="telegram_transcribe",
@@ -290,7 +304,7 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
                 "required": ["target", "message_id", "text"],
             },
             argv=lambda a: ["edit", a["target"], "--message-id", str(int(a["message_id"])), "--text", a["text"]]
-            + (["--execute"] if a.get("execute") else []),
+            + (["--execute"] if opt_bool(a, "execute") else []),
             timeout=120,
         ),
         ToolSpec(
@@ -355,11 +369,11 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
                 "required": ["target"],
             },
             argv=lambda a: ["rich-send", a["target"], _rich_source(a)[0]]
-            + (["--rtl"] if a.get("rtl") else [])
+            + (["--rtl"] if opt_bool(a, "rtl") else [])
             + (["--reply-to", str(int(a["reply_to"]))] if a.get("reply_to") else [])
-            + (["--silent"] if a.get("silent") else [])
+            + (["--silent"] if opt_bool(a, "silent") else [])
             + (["--random-id", str(int(a["random_id"]))] if a.get("random_id") else [])
-            + (["--execute"] if a.get("execute") else []),
+            + (["--execute"] if opt_bool(a, "execute") else []),
             stdin=lambda a: _rich_source(a)[1],
             timeout=120,
         ),
@@ -377,8 +391,8 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
                 "required": ["target", "message_id"],
             },
             argv=lambda a: ["rich-edit", a["target"], _rich_source(a)[0], "--message-id", str(int(a["message_id"]))]
-            + (["--rtl"] if a.get("rtl") else [])
-            + (["--execute"] if a.get("execute") else []),
+            + (["--rtl"] if opt_bool(a, "rtl") else [])
+            + (["--execute"] if opt_bool(a, "execute") else []),
             stdin=lambda a: _rich_source(a)[1],
             timeout=120,
         ),
@@ -395,9 +409,9 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
                     "to_target": {"type": "string", "description": "Destination chat: @username, chat id, or me"},
                     "message_ids": {
                         "type": "array",
-                        "items": {"type": "integer"},
+                        "items": {"type": "integer", "minimum": 1},
                         "minItems": 1,
-                        "maxItems": 100,
+                        "maxItems": MAX_MESSAGE_IDS,
                         "description": "Positive message IDs to forward",
                     },
                     "silent": {"type": "boolean", "description": "true: no notification sound"},
@@ -413,13 +427,13 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
                 a["from_target"],
                 a["to_target"],
                 "--message-ids",
-                ",".join(str(int(i)) for i in a["message_ids"]),
+                _message_ids_arg(a),
             ]
-            + (["--silent"] if a.get("silent") else [])
-            + (["--drop-author"] if a.get("drop_author") else [])
-            + (["--drop-media-captions"] if a.get("drop_media_captions") else [])
-            + (["--noforwards"] if a.get("noforwards") else [])
-            + (["--execute"] if a.get("execute") else []),
+            + (["--silent"] if opt_bool(a, "silent") else [])
+            + (["--drop-author"] if opt_bool(a, "drop_author") else [])
+            + (["--drop-media-captions"] if opt_bool(a, "drop_media_captions") else [])
+            + (["--noforwards"] if opt_bool(a, "noforwards") else [])
+            + (["--execute"] if opt_bool(a, "execute") else []),
             timeout=120,
         ),
         ToolSpec(
@@ -434,9 +448,9 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
                     "target": {"type": "string", "description": "Chat: @username, chat id, or me"},
                     "message_ids": {
                         "type": "array",
-                        "items": {"type": "integer"},
+                        "items": {"type": "integer", "minimum": 1},
                         "minItems": 1,
-                        "maxItems": 100,
+                        "maxItems": MAX_MESSAGE_IDS,
                         "description": "Positive message IDs to delete",
                     },
                     "revoke": {"type": "boolean", "description": "true (default): delete for everyone when supported"},
@@ -448,10 +462,10 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
                 "delete",
                 a["target"],
                 "--message-ids",
-                ",".join(str(int(i)) for i in a["message_ids"]),
+                _message_ids_arg(a),
             ]
-            + (["--no-revoke"] if a.get("revoke") is False else [])
-            + (["--execute"] if a.get("execute") else []),
+            + (["--no-revoke"] if not opt_bool(a, "revoke", default=True) else [])
+            + (["--execute"] if opt_bool(a, "execute") else []),
             timeout=120,
         ),
         ToolSpec(
@@ -473,10 +487,10 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
                 "required": ["target", "message_id"],
             },
             argv=lambda a: ["pin", a["target"], "--message-id", str(int(a["message_id"]))]
-            + (["--unpin"] if a.get("unpin") else [])
-            + (["--notify"] if a.get("notify") else [])
-            + (["--pm-oneside"] if a.get("pm_oneside") else [])
-            + (["--execute"] if a.get("execute") else []),
+            + (["--unpin"] if opt_bool(a, "unpin") else [])
+            + (["--notify"] if opt_bool(a, "notify") else [])
+            + (["--pm-oneside"] if opt_bool(a, "pm_oneside") else [])
+            + (["--execute"] if opt_bool(a, "execute") else []),
             timeout=120,
         ),
         ToolSpec(
@@ -498,9 +512,9 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
             },
             argv=lambda a: ["mark-read", a["target"]]
             + (["--max-id", str(int(a["max_id"]))] if a.get("max_id") is not None else [])
-            + (["--clear-mentions"] if a.get("clear_mentions") else [])
-            + (["--clear-reactions"] if a.get("clear_reactions") else [])
-            + (["--execute"] if a.get("execute") else []),
+            + (["--clear-mentions"] if opt_bool(a, "clear_mentions") else [])
+            + (["--clear-reactions"] if opt_bool(a, "clear_reactions") else [])
+            + (["--execute"] if opt_bool(a, "execute") else []),
             timeout=120,
         ),
         ToolSpec(
@@ -529,10 +543,10 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
             },
             argv=lambda a: ["draft-save", a["target"]]
             + (["--text", a["text"]] if a.get("text") is not None else [])
-            + (["--clear"] if a.get("clear") else [])
+            + (["--clear"] if opt_bool(a, "clear") else [])
             + (["--reply-to", str(int(a["reply_to"]))] if a.get("reply_to") else [])
-            + (["--no-webpage"] if a.get("no_webpage") else [])
-            + (["--execute"] if a.get("execute") else []),
+            + (["--no-webpage"] if opt_bool(a, "no_webpage") else [])
+            + (["--execute"] if opt_bool(a, "execute") else []),
             timeout=120,
         ),
         ToolSpec(
@@ -555,9 +569,9 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
             },
             argv=lambda a: ["react", a["target"], "--message-id", str(int(a["message_id"]))]
             + (["--emoji", a["emoji"]] if a.get("emoji") is not None else [])
-            + (["--remove"] if a.get("remove") else [])
-            + (["--big"] if a.get("big") else [])
-            + (["--execute"] if a.get("execute") else []),
+            + (["--remove"] if opt_bool(a, "remove") else [])
+            + (["--big"] if opt_bool(a, "big") else [])
+            + (["--execute"] if opt_bool(a, "execute") else []),
             timeout=120,
         ),
         ToolSpec(
@@ -603,13 +617,13 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
                 "required": ["target", "question", "options"],
             },
             argv=lambda a: ["poll-create", a["target"], "--question", a["question"]]
-            + [x for opt in a["options"] for x in ("--option", opt)]
-            + (["--multiple-choice"] if a.get("multiple_choice") else [])
-            + (["--quiz"] if a.get("quiz") else [])
+            + [x for opt in opt_list(a, "options", required=True) for x in ("--option", opt)]
+            + (["--multiple-choice"] if opt_bool(a, "multiple_choice") else [])
+            + (["--quiz"] if opt_bool(a, "quiz") else [])
             + (["--correct-option", str(int(a["correct_option"]))] if a.get("correct_option") is not None else [])
-            + (["--public-voters"] if a.get("public_voters") else [])
-            + (["--silent"] if a.get("silent") else [])
-            + (["--execute"] if a.get("execute") else []),
+            + (["--public-voters"] if opt_bool(a, "public_voters") else [])
+            + (["--silent"] if opt_bool(a, "silent") else [])
+            + (["--execute"] if opt_bool(a, "execute") else []),
             timeout=120,
         ),
         ToolSpec(
@@ -673,8 +687,8 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
             + (["--short-name", a["short_name"]] if a.get("short_name") else [])
             + (["--start-param", a["start_param"]] if a.get("start_param") else [])
             + (["--platform", a["platform"]] if a.get("platform") else [])
-            + (["--compact"] if a.get("compact") else [])
-            + (["--execute"] if a.get("execute") else []),
+            + (["--compact"] if opt_bool(a, "compact") else [])
+            + (["--execute"] if opt_bool(a, "execute") else []),
             timeout=120,
         ),
     ]

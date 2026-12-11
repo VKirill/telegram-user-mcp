@@ -16,6 +16,7 @@ from .models import TriggerEvent, VALID_EVENTS
 from .services import (
     RuleEngine,
     load_rules_document,
+    load_rules_snapshot,
     run_listener,
     run_schedule_command,
 )
@@ -86,7 +87,7 @@ def main(
         )
         return 0
 
-    doc = load_rules_document(paths.rules_file)
+    doc, version = load_rules_snapshot(paths.rules_file)
 
     if args.simulate:
         sender = int(args.simulate[0])
@@ -119,7 +120,7 @@ def main(
         return 0
 
     try:
-        return asyncio.run(run_listener(paths, doc))
+        return asyncio.run(run_listener(paths, doc, version))
     except UserError as exc:
         log.error("account %s is not logged in: %s", paths.account, exc)
         return 1

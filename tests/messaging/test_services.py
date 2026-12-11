@@ -428,6 +428,8 @@ class ChatActionsServiceTest(unittest.IsolatedAsyncioTestCase):
     async def test_delete_pin_and_mark_read(self):
         gateway = SimpleNamespace(
             resolve=AsyncMock(return_value=("peer", None, None)),
+            is_channel_peer=lambda _p: False,
+            verify_messages_in_peer=AsyncMock(),
             delete_messages=AsyncMock(),
             pin_message=AsyncMock(),
             unpin_message=AsyncMock(),
@@ -446,6 +448,32 @@ class ChatActionsServiceTest(unittest.IsolatedAsyncioTestCase):
             await svc.delete(del_args)
         self.assertEqual(json.loads(out.getvalue())["status"], "deleted")
         gateway.delete_messages.assert_awaited_once_with("peer", [5, 6], revoke=True)
+
+        # Channel with revoke=False is rejected in dry-run and execute
+        chan_gw = SimpleNamespace(
+            resolve=AsyncMock(return_value=("chan_peer", None, None)),
+            is_channel_peer=lambda _p: True,
+            verify_messages_in_peer=AsyncMock(),
+            delete_messages=AsyncMock(),
+        )
+        with self.assertRaises(UserError):
+            await ChatActionsService(chan_gw).delete(
+                SimpleNamespace(target="@chan", message_ids=[1], revoke=False, execute=False)
+            )
+        chan_gw.delete_messages.assert_not_called()
+
+        # Ownership failure stops deletion before delete_messages is called
+        bad_gw = SimpleNamespace(
+            resolve=AsyncMock(return_value=("peer", None, None)),
+            is_channel_peer=lambda _p: False,
+            verify_messages_in_peer=AsyncMock(side_effect=UserError("wrong chat")),
+            delete_messages=AsyncMock(),
+        )
+        with self.assertRaises(UserError):
+            await ChatActionsService(bad_gw).delete(
+                SimpleNamespace(target="@c", message_ids=[1, 999], revoke=True, execute=True)
+            )
+        bad_gw.delete_messages.assert_not_called()
 
         pin_args = SimpleNamespace(target="@c", message_id=9, unpin=False, notify=True, pm_oneside=False, execute=False)
         with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -623,6 +651,51 @@ class PollsAndWebAppServiceTest(unittest.IsolatedAsyncioTestCase):
             await PollsService(gateway).vote(
                 SimpleNamespace(target="@c", message_id=1, option_indices=[0], option_texts=None, execute=False)
             )
+
+    async def test_poll_results_with_real_gateway_and_update_message_poll(self):
+        from telethon import types
+        from telegram_user_mcp.messaging.gateway import MessagesGateway
+
+        poll_msg = SimpleNamespace(
+            id=42,
+            media=types.MessageMediaPoll(
+                poll=types.Poll(
+                    id=987654,
+                    question=types.TextWithEntities(text="Favorite?", entities=[]),
+                    answers=[
+                        types.PollAnswer(text=types.TextWithEntities(text="A", entities=[]), option=b"0"),
+                        types.PollAnswer(text=types.TextWithEntities(text="B", entities=[]), option=b"1"),
+                    ],
+                    hash=0,
+                ),
+                results=types.PollResults(total_voters=2),
+            ),
+        )
+        poll_upd = types.UpdateMessagePoll(
+            poll_id=987654,
+            results=types.PollResults(
+                total_voters=2,
+                results=[
+                    types.PollAnswerVoters(option=b"0", voters=1, chosen=True),
+                    types.PollAnswerVoters(option=b"1", voters=1, chosen=False),
+                ],
+                solution="Both are good",
+            ),
+        )
+        updates = types.Updates(updates=[poll_upd], users=[], chats=[], date=None, seq=1)
+        fake_client = AsyncMock(return_value=updates)
+        fake_client.get_input_entity = AsyncMock(return_value=types.InputPeerSelf())
+        fake_client.get_messages = AsyncMock(return_value=poll_msg)
+
+        gw = MessagesGateway(fake_client)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            await PollsService(gw).results(SimpleNamespace(target="me", message_id=42))
+        emitted = json.loads(out.getvalue())
+        self.assertEqual(emitted["poll_id"], 987654)
+        self.assertEqual(emitted["question"], "Favorite?")
+        self.assertEqual(emitted["total_voters"], 2)
+        self.assertEqual(emitted["solution"], "Both are good")
+        self.assertEqual([r["text"] for r in emitted["results"]], ["A", "B"])
 
     async def test_webapp_open_never_logs_signed_url_or_writes_disk(self):
         signed_url = "https://miniapp.example/#tgWebAppData=SUPER_SECRET_SIGNED_TOKEN"

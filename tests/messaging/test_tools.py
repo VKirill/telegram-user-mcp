@@ -373,7 +373,7 @@ class MessagingToolsTests(unittest.TestCase):
         self.assertEqual(parsed["text"], "SECRET_TRANSCRIBED_VOICE_TEXT")
         self.assertTrue(parsed["webhook_delivery"]["ok"])
         self.assertEqual(parsed["webhook_delivery"]["event"], "transcribe.completed")
-        self.assertEqual(parsed["webhook_delivery"]["target_path"], "/tx")
+        self.assertNotIn("target_path", parsed["webhook_delivery"])
 
         headers = captured["headers"]
         assert isinstance(headers, dict)
@@ -416,6 +416,53 @@ class MessagingToolsTests(unittest.TestCase):
         self.assertFalse(parsed["webhook_delivery"]["ok"])
         self.assertEqual(parsed["webhook_delivery"]["status_code"], 500)
         self.assertIn("WARNING telegram_user_mcp.messaging.tools:", log_buf.getvalue())
+
+    def test_invalid_message_id_rejects_entire_delete_or_forward(self) -> None:
+        app = ServerApp(self.ctx.config, runner=self.ctx.runner)
+        with patch.object(self.ctx.runner, "run") as runner:
+            for value in (True, 42.9, "42", 0, -1, None):
+                for execute in (False, True):
+                    for tool, targets in (
+                        ("telegram_delete", {"target": "me"}),
+                        ("telegram_forward", {"from_target": "@a", "to_target": "me"}),
+                    ):
+                        with self.subTest(tool=tool, value=value, execute=execute):
+                            result = app.call_tool(tool, {
+                                **targets, "message_ids": [7, value], "execute": execute,
+                            })
+                            runner.assert_not_called()
+                            self.assertTrue(result.startswith("Error:"))
+
+    def test_string_false_and_malformed_types_rejected_before_execution(self) -> None:
+        delete_spec = self.by_name["telegram_delete"]
+        assert delete_spec.argv is not None
+        for bad in (
+            {"target": "@a", "message_ids": [1], "execute": "false"},
+            {"target": "@a", "message_ids": [1], "execute": "true"},
+            {"target": "@a", "message_ids": [1], "execute": 1},
+            {"target": "@a", "message_ids": [1], "revoke": "false"},
+            {"target": "@a", "message_ids": "123", "execute": False},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    delete_spec.argv(bad)
+
+        app = ServerApp(self.ctx.config, runner=self.ctx.runner)
+        with patch.object(self.ctx.runner, "run") as run_mock:
+            res = app.call_tool(
+                "telegram_delete",
+                {"target": "@a", "message_ids": [1], "execute": "false"},
+            )
+            run_mock.assert_not_called()
+        self.assertTrue(res is not None and res.startswith("Error:"))
+
+        with patch.object(self.ctx.runner, "run") as run_mock:
+            res_arr = app.call_tool(
+                "telegram_delete",
+                {"target": "@a", "message_ids": "123"},
+            )
+            run_mock.assert_not_called()
+        self.assertTrue(res_arr is not None and res_arr.startswith("Error:"))
 
 
 if __name__ == "__main__":

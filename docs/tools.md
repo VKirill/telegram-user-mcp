@@ -92,7 +92,7 @@ File endpoint rules: upload names are `[A-Za-z0-9._-]`, up to 150 characters, no
 ## Folders, topics, actions, drafts, reactions, and polls
 
 - **Folders and forum topics:** `telegram_folders` lists your dialog filters (useful for checking chat IDs or targeting a `folder` in webhook rules/schedules). `telegram_topics` lists forum topics in a supergroup/forum chat.
-- **Chat actions:** `telegram_forward` forwards 1–100 messages across chats (supports `drop_author`, `drop_media_captions`, `noforwards`). `telegram_delete`, `telegram_pin`, and `telegram_mark_read` all default to dry-run (`execute: true` required).
+- **Chat actions:** `telegram_forward` forwards 1–100 messages across chats (supports `drop_author`, `drop_media_captions`, `noforwards`). `telegram_delete` (verifies every `message_id` belongs to the target chat before deleting and rejects `revoke: false` in channels/supergroups), `telegram_pin`, and `telegram_mark_read` all default to dry-run (`execute: true` required).
 - **Cloud drafts (safe review flow):** use `telegram_draft_save` to stage a reply in a chat without sending it so the owner can review, edit, or send manually in Telegram; `telegram_drafts` lists existing drafts.
 - **Reactions and polls:** `telegram_react` / `telegram_reactions` set, remove, or inspect emoji reactions. `telegram_poll_create` creates standard or quiz polls (2–10 options), `telegram_poll_vote` submits votes by `option_indices` or exact `option_texts`, and `telegram_poll_results` returns live counts.
 
@@ -116,7 +116,7 @@ Supported `platform` values: `web` (default), `weba`, `webk`, `android`, `ios`, 
 
 ## Webhooks and triggers
 
-Use `telegram_webhook_list`, `telegram_webhook_create`, `telegram_webhook_update`, `telegram_webhook_delete`, `telegram_webhook_test`, and `telegram_webhook_history` to inspect, test, and manage realtime event rules and scheduled digests in `triggers/<account>.json` without manually editing JSON. Outbound webhooks require `TG_WEBHOOK_ALLOW_HOSTS`; see [Webhooks](webhooks.md) for all 4 levels, signing, and inbound HTTP hooks.
+Use `telegram_webhook_list`, `telegram_webhook_create`, `telegram_webhook_update`, `telegram_webhook_delete`, `telegram_webhook_test`, and `telegram_webhook_history` to inspect (with secrets redacted), test, and manage realtime HTTP webhook rules and scheduled digests in `triggers/<account>.json` without manually editing JSON (`secret_env` over MCP is restricted to `TG_WEBHOOK_SECRET` / `TG_WEBHOOK_SECRET_<NAME>`; local subprocess `argv`, `on_start`, and custom `secret_env` entries remain owner-managed in the rules file and cannot be modified or deleted via MCP). Outbound webhooks require `TG_WEBHOOK_ALLOW_HOSTS`; see [Webhooks](webhooks.md) for all 4 levels, signing, and inbound HTTP hooks.
 
 ## Agent skills
 

@@ -201,51 +201,16 @@ class TriggerGateway:
         job_dir: Path,
         media: str = "none",
     ) -> dict[str, Any]:
-        """Export messages newer than ``min_id`` into ``job_dir/result.json`` using ExportJob."""
-        from .. import account, export, messaging
+        """Export messages newer than ``min_id`` (with media per ``media`` filter) into ``job_dir``."""
+        from .. import export
 
-        msg_gw = messaging.MessagesGateway(self._client)
-        acct_gw = account.AccountGateway(self._client)
-        peer, _, _ = await msg_gw.resolve(str(chat_id))
-        entity = await acct_gw.get_entity(peer)
-
-        messages: list[Any] = []
-        async for msg in msg_gw.iter_messages(peer, min_id=min_id):
-            messages.append(msg)
-
-        if not messages:
-            return {
-                "chat_id": int(chat_id),
-                "min_id": min_id,
-                "max_id": min_id,
-                "count": 0,
-                "result_path": None,
-            }
-
-        job = export.ExportJob(job_dir)
-        title = getattr(entity, "title", None) or getattr(entity, "first_name", None)
-        header = {
-            "format": export.EXPORT_FORMAT,
-            "chat_id": int(chat_id),
-            "title": title,
-            "min_id": min_id,
-            "media": media,
-        }
-        job.open(header)
-        max_id = min_id
-        for msg in reversed(messages):
-            if isinstance(msg.id, int) and msg.id > max_id:
-                max_id = msg.id
-            job.add(messaging.message_record(msg))
-        summary = {"messages": len(messages), "min_id": min_id, "max_id": max_id}
-        job.close(summary)
-        return {
-            "chat_id": int(chat_id),
-            "min_id": min_id,
-            "max_id": max_id,
-            "count": len(messages),
-            "result_path": str(job.dir / "result.json"),
-        }
+        return await export.run_incremental_export(
+            self._client,
+            chat_id,
+            min_id=min_id,
+            job_dir=job_dir,
+            media=media,
+        )
 
 
 def register_handlers(

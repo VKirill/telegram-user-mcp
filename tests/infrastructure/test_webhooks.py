@@ -1,6 +1,7 @@
 """Unit tests for shared webhook validation, HMAC signing, delivery retries, history, and logging."""
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import stat
@@ -91,6 +92,20 @@ class TestAllowlistAndUrlValidation(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "WEBHOOK_HOST_NOT_ALLOWED")
 
 
+    def test_only_unambiguous_ascii_urls_and_valid_host_labels(self) -> None:
+        for char in (" ", "\t", "\\", "\x01", "\x7f", "é"):
+            for part in ("hooks{c}.example.com/path", "hooks.example.com/a{c}b",
+                         "hooks.example.com/?q=a{c}b"):
+                with self.subTest(char=char, part=part), self.assertRaises(UserError) as ctx:
+                    validate_webhook_url("https://" + part.format(c=char), ("*.example.com",))
+                self.assertEqual(ctx.exception.code, "WEBHOOK_INVALID_URL")
+        for host in ("bad_.example.com", "a..example.com", "-bad.example.com",
+                     "x" * 64 + ".example.com", "[::1]suffix", "[::1"):
+            with self.subTest(host=host), self.assertRaises(UserError) as ctx:
+                validate_webhook_url(f"https://{host}/", ("*.example.com", "::1"))
+            self.assertEqual(ctx.exception.code, "WEBHOOK_INVALID_URL")
+
+
 class TestHmacSigning(unittest.TestCase):
     def test_sign_and_verify_signature(self) -> None:
         body = b'{"event":"message.new","chat_id":123}'
@@ -148,6 +163,7 @@ class TestDeliverWebhook(unittest.TestCase):
             sent_headers = captured["headers"]
             assert isinstance(sent_headers, dict)
             self.assertEqual(sent_headers["Content-Type"], "application/json")
+            self.assertEqual(sent_headers["Host"], "hooks.example.com")
             self.assertEqual(sent_headers["X-Telegram-MCP-Event"], "message.new")
             self.assertEqual(sent_headers["X-Custom"], "1")
             UUID(sent_headers["X-Telegram-MCP-Delivery"])
@@ -165,7 +181,8 @@ class TestDeliverWebhook(unittest.TestCase):
             self.assertEqual(result["rule"], "notify-rule")
             self.assertEqual(result["event"], "message.new")
             self.assertEqual(result["target_host"], "hooks.example.com")
-            self.assertEqual(result["target_path"], "/ingest")
+            self.assertNotIn("/ingest", json.dumps(result))
+            self.assertEqual(result["target_scheme"], "https")
             self.assertIsNone(result["error"])
 
             history_text = history_path.read_text(encoding="utf-8")
@@ -218,6 +235,20 @@ class TestDeliverWebhook(unittest.TestCase):
         self.assertEqual(failed["attempts"], 3)
         self.assertEqual(failed["error"], "URLError")
         self.assertEqual(net_sleeps, [0.5, 1.0])
+
+    def test_http_protocol_failure_is_recorded_without_response_text(self) -> None:
+        def malformed(*_args):
+            raise http.client.BadStatusLine("private response text")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            history = Path(tmp) / "history.jsonl"
+            result = deliver_webhook("https://example.com/", "test", {}, allow_hosts=("example.com",),
+                                     history_path=history, retries=2, transport=malformed, sleep_fn=lambda _: None)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["error"], "BadStatusLine")
+            self.assertEqual(result["attempts"], 2)
+            self.assertEqual(read_delivery_history(history), [result])
+            self.assertNotIn("private response text", history.read_text())
 
     def test_no_retry_on_client_4xx_errors(self) -> None:
         for transport_case in (
@@ -277,6 +308,63 @@ class TestDeliverWebhook(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_host_and_framing_headers_cannot_be_overridden_and_crlf_rejected(self) -> None:
+        received_hosts: list[list[str]] = []
+
+        class HostCaptureHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args: object) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                received_hosts.append(self.headers.get_all("Host") or [])
+                self.send_response(200)
+                self.end_headers()
+
+        server = HTTPServer(("127.0.0.1", 0), HostCaptureHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            res = deliver_webhook(
+                f"http://127.0.0.1:{port}/hook",
+                "webhook.test",
+                {"ok": True},
+                allow_hosts=("127.0.0.1",),
+                headers={
+                    "Host": "internal-admin.corp",
+                    "Transfer-Encoding": "chunked",
+                    "Content-Length": "999",
+                    "Connection": "close",
+                    "X-Safe": "ok",
+                },
+                retries=1,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(received_hosts, [[f"127.0.0.1:{port}"]])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        for bad_headers in (
+            {"": "empty-name"},
+            {"Bad Name": "space"},
+            {"X-Test": "line1\r\nInjected: yes"},
+            {"X-Test": "null\x00byte"},
+            {"X-Test": "not latin-1: ☀"},
+            {"X-Test": "tab\tvalue"},
+        ):
+            with self.subTest(bad_headers=bad_headers):
+                with self.assertRaises(UserError) as ctx:
+                    deliver_webhook(
+                        "https://hooks.example.com/hook",
+                        "webhook.test",
+                        {"ok": True},
+                        allow_hosts=("hooks.example.com",),
+                        headers=bad_headers,
+                        transport=lambda u, b, h, t: (200, b""),
+                    )
+                self.assertEqual(ctx.exception.code, "WEBHOOK_INVALID_HEADER")
 
     def test_logging_never_leaks_secrets_query_or_payload_body(self) -> None:
         buf = io.StringIO()
@@ -353,7 +441,7 @@ class TestDeliveryHistory(unittest.TestCase):
             self.assertEqual(len(lines), 3)
             for line in lines:
                 parsed = json.loads(line)
-                self.assertEqual(parsed["target_path"], "/ingest")
+                self.assertNotIn("target_path", parsed)
                 self.assertNotIn("secret", parsed)
                 self.assertNotIn("body", parsed)
                 self.assertNotIn("headers", parsed)
@@ -373,10 +461,11 @@ class TestDeliveryHistory(unittest.TestCase):
             self.assertEqual(read_delivery_history(missing), [])
 
             corrupt = Path(tmp) / "corrupt.jsonl"
-            corrupt.write_text('not-json\n{"delivery_id":"d1","rule":"r1"}\n[1,2]\n', encoding="utf-8")
+            corrupt.write_text('not-json\n{"delivery_id":"d1","rule":"r1","target_path":"/short/key"}\n[1,2]\n', encoding="utf-8")
             items = read_delivery_history(corrupt)
             self.assertEqual(len(items), 1)
             self.assertEqual(items[0]["delivery_id"], "d1")
+            self.assertNotIn("/short/key", json.dumps(items))
 
 
 if __name__ == "__main__":

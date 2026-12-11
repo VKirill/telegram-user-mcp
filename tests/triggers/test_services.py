@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import multiprocessing
 import os
 import signal
 import stat
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -28,6 +30,7 @@ from telegram_user_mcp.triggers.services import (
     ScheduleRunner,
     fire,
     load_rules,
+    load_rules_snapshot,
     matching,
     watch_rules_file,
 )
@@ -92,7 +95,52 @@ class _FakeScheduleGateway:
         }
 
 
+def _parallel_runner(root: str, gw: _FakeScheduleGateway) -> ScheduleRunner:
+    paths = trigger_paths(root, environ={"TG_WEBHOOK_ALLOW_HOSTS": "hooks.example.com"})
+    doc = RulesDocument.from_raw({"schedules": [
+        {"name": name, "kind": "daily_digest", "interval_minutes": 5, "chat_ids": [cid],
+         "webhook": {"url": "https://hooks.example.com"}}
+        for name, cid in (("slow", 1), ("other", 2))
+    ]})
+    return ScheduleRunner(doc, paths, gw, transport=lambda *_: 200)
+
+
+def _run_slow_schedule(root: str, entered: Any, release: Any) -> None:
+    class PausedGateway(_FakeScheduleGateway):
+        async def fetch_chat_messages(self, chat_id: int, **kwargs: Any) -> list:
+            entered.set()
+            if not release.wait(10):
+                raise TimeoutError("test did not release schedule")
+            return [{"id": 8, "text": "first"}]
+
+    asyncio.run(_parallel_runner(root, PausedGateway()).run_schedule_once("slow"))
+
+
 class TriggerServicesTests(unittest.TestCase):
+    def test_parallel_processes_skip_busy_job_and_merge_distinct_checkpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = multiprocessing.get_context("spawn")
+            entered, release = ctx.Event(), ctx.Event()
+            child = ctx.Process(target=_run_slow_schedule, args=(tmp, entered, release))
+            child.start()
+            try:
+                self.assertTrue(entered.wait(10))
+                gw = _FakeScheduleGateway()
+                gw.messages_by_chat[2] = [{"id": 12, "date": datetime.now(timezone.utc)}]
+                runner = _parallel_runner(tmp, gw)
+                busy = asyncio.run(runner.run_schedule_once("slow"))
+                self.assertEqual(busy["skipped"], "already_running")
+                due = asyncio.run(runner.run_due())
+                self.assertEqual([r["schedule"] for r in due], ["other"])
+            finally:
+                release.set()
+                child.join(10)
+            self.assertEqual(child.exitcode, 0)
+            for name, expected in (("slow", {"1": 8}), ("other", {"2": 12})):
+                self.assertEqual(runner.get_schedule_state(name)["last_message_ids"], expected)
+            self.assertEqual(asyncio.run(runner.run_due()), [])
+
+
     def test_load_rules_and_matching(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             rules_path = Path(tmp) / "rules.json"
@@ -158,7 +206,7 @@ class TriggerServicesTests(unittest.TestCase):
         joined = "\n".join(cm.output)
         self.assertIn("timeout rule=slow after 0.05s", joined)
 
-    def test_rule_engine_folder_caching_and_invalidation(self) -> None:
+    def test_folder_authorization_is_fresh_and_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             paths = trigger_paths(
                 tmp,
@@ -176,23 +224,12 @@ class TriggerServicesTests(unittest.TestCase):
                     ),
                 )
             )
-            calls = 0
-
-            def resolve_folder(name: str) -> set[int]:
-                nonlocal calls
-                calls += 1
-                return {100, 200} if name == "Work" else set()
-
-            engine = RuleEngine(doc, paths, resolve_folder_fn=resolve_folder)
-            ev_hit = TriggerEvent(event_type="message", chat_id=100, sender_id=5)
-            ev_miss = TriggerEvent(event_type="message", chat_id=999, sender_id=5)
-            self.assertEqual([r.name for r in engine.match_event(ev_hit)], ["folder-watch"])
-            self.assertEqual([r.name for r in engine.match_event(ev_miss)], [])
-            self.assertEqual(calls, 1)
-
-            engine.update_document(doc)
-            self.assertEqual([r.name for r in engine.match_event(ev_hit)], ["folder-watch"])
-            self.assertEqual(calls, 2)
+            ev = TriggerEvent(event_type="message", chat_id=100, sender_id=5)
+            lookup = mock.AsyncMock(side_effect=[{100}, set(), {100}, OSError(), {100}])
+            engine = RuleEngine(doc, paths, resolve_folder_fn=lookup)
+            for authorized in (True, False, True, False, True):
+                hits = asyncio.run(engine.match_event_async(ev))
+                self.assertEqual(bool(hits), authorized)
 
     def test_rule_engine_payload_modes_hmac_and_log_safety(self) -> None:
         captured: list[tuple[str, bytes, dict[str, str]]] = []
@@ -297,6 +334,117 @@ class TriggerServicesTests(unittest.TestCase):
             history = read_delivery_history(paths.webhook_history_file, limit=10)
             self.assertEqual(len(history), 2)
 
+    def test_reload_cancels_only_stale_debounced_actions(self) -> None:
+        async def exercise(paths, replacement):
+            def rule(name, delay):
+                return {"name": name, "events": ["message"], "debounce_seconds": delay,
+                        "webhook": {"url": "https://hooks.example.com/" + name}}
+            changing, stable = rule("changing", 60), rule("stable", 0.02)
+            doc = RulesDocument.from_raw([changing, stable])
+            transport = mock.Mock(return_value=200)
+            engine = RuleEngine(doc, paths, transport=transport)
+            event = TriggerEvent(event_type="message")
+            pending = [asyncio.create_task(engine.dispatch_rule(r, event)) for r in doc.rules]
+            await asyncio.sleep(0)
+            rules = [stable] if replacement is None else [dict(changing, **replacement), stable]
+            engine.update_document(RulesDocument.from_raw(rules))
+            await asyncio.wait_for(asyncio.gather(*pending), timeout=1)
+            transport.assert_called_once()
+            self.assertEqual(transport.call_args.args[0], stable["webhook"]["url"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = trigger_paths(tmp, environ={"TG_WEBHOOK_ALLOW_HOSTS": "hooks.example.com"})
+            for replacement in (None, {"enabled": False}, {"webhook": {"url": "https://hooks.example.com/new"}}):
+                with self.subTest(replacement=replacement):
+                    asyncio.run(exercise(paths, replacement))
+
+    def test_reload_during_delivery_blocks_retry_to_old_target(self) -> None:
+        async def exercise(paths):
+            started, release = asyncio.Event(), threading.Event()
+            loop = asyncio.get_running_loop()
+
+            def backoff(_delay):
+                loop.call_soon_threadsafe(started.set)
+                if not release.wait(2):
+                    raise AssertionError("reload did not release backoff")
+
+            doc = RulesDocument.from_raw([{"name": "retry", "events": ["message"],
+                                           "webhook": {"url": "https://hooks.example.com/"}}])
+            transport = mock.Mock(return_value=503)
+            engine = RuleEngine(doc, paths, transport=transport, sleep_fn=backoff)
+            task = asyncio.create_task(engine.dispatch_rule(doc.rules[0], TriggerEvent(event_type="message")))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                engine.update_document(RulesDocument())
+            finally:
+                release.set()
+            result = await task
+            self.assertEqual(result["webhook"]["error"], "rule_changed")
+            transport.assert_called_once()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(exercise(trigger_paths(tmp, environ={"TG_WEBHOOK_ALLOW_HOSTS": "hooks.example.com"})))
+
+    def test_digest_checks_schedule_after_fetch_and_before_each_retry(self) -> None:
+        rule = {"name": "digest", "kind": "daily_digest", "interval_minutes": 5, "chat_ids": [1],
+                "webhook": {"url": "https://hooks.example.com", "payload_mode": "full"}}
+        doc = RulesDocument.from_raw({"schedules": [rule]})
+        disabled = RulesDocument.from_raw({"schedules": [dict(rule, enabled=False)]})
+
+        async def exercise(paths, when):
+            loop = asyncio.get_running_loop()
+            waiting, release = asyncio.Event(), threading.Event()
+
+            def backoff(_delay):
+                loop.call_soon_threadsafe(waiting.set)
+                if not release.wait(2):
+                    raise AssertionError("retry not released")
+
+            async def fetch(*args, **kwargs):
+                if when == "fetch":
+                    runner.update_document(disabled)
+                    runner.update_document(doc)  # must not revive the old run
+                else:
+                    runner.update_document(RulesDocument.from_raw({"schedules": [rule]}))
+                return [{"id": 7, "text": "test message"}]
+
+            gw = _FakeScheduleGateway()
+            gw.fetch_chat_messages = mock.AsyncMock(side_effect=fetch)
+            transport = mock.Mock(return_value=503)
+            runner = ScheduleRunner(doc, paths, gw, transport=transport, sleep_fn=backoff)
+            task = asyncio.create_task(runner.run_schedule_once("digest"))
+            if when == "retry":
+                try:
+                    await asyncio.wait_for(waiting.wait(), timeout=2)
+                    runner.update_document(disabled)
+                finally:
+                    release.set()
+            result = await task
+            if when == "fetch":
+                transport.assert_not_called()
+                self.assertFalse(result["dispatched"])
+                self.assertEqual(runner.get_schedule_state("digest"), {})
+            else:
+                transport.assert_called_once()
+                self.assertEqual(result["delivery"]["webhook"]["error"], "rule_changed")
+
+        for when in ("fetch", "retry"):
+            with self.subTest(when=when), tempfile.TemporaryDirectory() as tmp:
+                paths = trigger_paths(tmp, environ={"TG_WEBHOOK_ALLOW_HOSTS": "hooks.example.com"})
+                asyncio.run(exercise(paths, when))
+
+    def test_reload_during_owner_action_suppresses_following_webhook(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = trigger_paths(tmp, environ={"TG_WEBHOOK_ALLOW_HOSTS": "hooks.example.com"})
+            doc = RulesDocument.from_raw([{"name": "both", "events": ["message"], "argv": ["example"],
+                                           "webhook": {"url": "https://hooks.example.com/"}}])
+            transport = mock.Mock(return_value=200)
+            engine = RuleEngine(doc, paths, transport=transport)
+            with mock.patch("telegram_user_mcp.triggers.services.fire",
+                            side_effect=lambda *a, **kw: engine.update_document(RulesDocument())):
+                asyncio.run(engine.dispatch_rule(doc.rules[0], TriggerEvent(event_type="message")))
+            transport.assert_not_called()
+
     def test_rule_engine_cooldown_and_debounce(self) -> None:
         sent: list[dict[str, Any]] = []
 
@@ -395,6 +543,7 @@ class TriggerServicesTests(unittest.TestCase):
                     watch_rules_file(
                         rules_path,
                         reloaded.append,
+                        initial_version=load_rules_snapshot(rules_path)[1],
                         interval=0.05,
                         stop_event=stop_event,
                     )
@@ -432,6 +581,30 @@ class TriggerServicesTests(unittest.TestCase):
             self.assertGreaterEqual(len(reloaded), 1)
             self.assertEqual(reloaded[-1].rules[0].name, "updated")
             self.assertTrue(any("reload failed" in line for line in cm.output))
+
+    def test_watcher_catches_replacement_before_first_poll(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rules.json"
+            path.write_text('[]')
+            _, version = load_rules_snapshot(path)
+            replacement = path.with_suffix(".new")
+            replacement.write_text('[{"name":"new","pattern":"hi","argv":["unused"]}]')
+            replacement.replace(path)
+            observed = []
+
+            async def watch():
+                stop = asyncio.Event()
+
+                def on_reload(doc):
+                    observed.extend(rule.name for rule in doc.rules)
+                    stop.set()
+
+                await asyncio.wait_for(watch_rules_file(
+                    path, on_reload, initial_version=version, interval=0.01, stop_event=stop,
+                ), timeout=2)
+
+            asyncio.run(watch())
+            self.assertEqual(observed, ["new"])
 
     def test_schedule_runner_is_due_interval_and_daily_at_timezone(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -603,6 +776,141 @@ class TriggerServicesTests(unittest.TestCase):
             assert paths.webhook_state_file is not None
             mode = stat.S_IMODE(paths.webhook_state_file.stat().st_mode)
             self.assertEqual(mode, 0o600)
+
+    def test_schedule_runner_isolates_telethon_rpc_error_and_runs_next_schedule(self) -> None:
+        from telethon.errors import ChannelPrivateError
+
+        delivered: list[str] = []
+
+        def fake_transport(
+            url: str, _body: bytes, _headers: dict[str, str], _timeout: int
+        ) -> tuple[int, bytes]:
+            delivered.append(url)
+            return 200, b""
+
+        class _FlakyGateway(_FakeScheduleGateway):
+            async def fetch_chat_messages(self, chat_id: int, **kwargs: Any) -> list[dict[str, Any]]:
+                if chat_id == 999:
+                    raise ChannelPrivateError(request=None)
+                return await super().fetch_chat_messages(chat_id, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = trigger_paths(
+                tmp,
+                environ={"TG_ROOT": tmp, "TG_WEBHOOK_ALLOW_HOSTS": "hooks.example.com"},
+            )
+            now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+            gw = _FlakyGateway()
+            gw.messages_by_chat[101] = [
+                {"id": 1, "sender_id": 1, "date": now - timedelta(hours=1), "text": "hello"}
+            ]
+            doc = parse_rules_document(
+                json.dumps(
+                    {
+                        "rules": [],
+                        "schedules": [
+                            {
+                                "name": "broken-chat",
+                                "kind": "daily_digest",
+                                "chat_ids": [999],
+                                "interval_minutes": 15,
+                                "webhook": {"url": "https://hooks.example.com/broken"},
+                            },
+                            {
+                                "name": "healthy-chat",
+                                "kind": "daily_digest",
+                                "chat_ids": [101],
+                                "interval_minutes": 15,
+                                "webhook": {"url": "https://hooks.example.com/healthy"},
+                            },
+                        ],
+                    }
+                )
+            )
+            runner = ScheduleRunner(
+                doc, paths, gw, transport=fake_transport, sleep_fn=lambda _s: None
+            )
+            with self.assertLogs("tg-triggers", level="ERROR") as cm:
+                results = asyncio.run(runner.run_due(now=now))
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0]["schedule"], "healthy-chat")
+            self.assertEqual(delivered, ["https://hooks.example.com/healthy"])
+            self.assertEqual(runner.get_schedule_state("broken-chat"), {})
+            self.assertIn("schedule failed name=broken-chat", "\n".join(cm.output))
+
+    def test_symlinked_exports_cannot_leave_configured_outbox(self) -> None:
+        from telegram_user_mcp.infrastructure.errors import UserError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outbox = Path(tmp) / "custom"
+            outbox.mkdir()
+            (outbox / "exports").symlink_to(tmp, target_is_directory=True)
+            paths = trigger_paths(tmp, environ={"TG_OUTBOX": str(outbox)})
+            schedule = ScheduledRule.from_dict({
+                "name": "safe", "kind": "incremental_export", "chat_ids": [1],
+                "interval_minutes": 5, "webhook": {"url": "https://hooks.example.com"},
+            })
+            gw = _FakeScheduleGateway()
+            runner = ScheduleRunner(RulesDocument(schedules=(schedule,)), paths, gw)
+            with self.assertRaises(UserError) as error:
+                asyncio.run(runner.run_schedule_once("safe"))
+            self.assertEqual(error.exception.code, "EXPORT_PATH_ESCAPE")
+            self.assertEqual(gw.export_calls, [])
+
+    def test_incremental_export_rejects_escaped_job_dir_before_creating_directory(self) -> None:
+        from telegram_user_mcp.infrastructure.errors import UserError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = trigger_paths(
+                tmp,
+                environ={"TG_ROOT": tmp, "TG_WEBHOOK_ALLOW_HOSTS": "hooks.example.com"},
+            )
+            gw = _FakeScheduleGateway()
+            sched = ScheduledRule.from_dict(
+                {
+                    "name": "safe-name",
+                    "kind": "incremental_export",
+                    "chat_ids": [101],
+                    "interval_minutes": 15,
+                    "webhook": {"url": "https://hooks.example.com/exp"},
+                }
+            )
+            # Simulate bypassing constructor validation
+            object.__setattr__(sched, "name", "../../escape")
+            runner = ScheduleRunner(RulesDocument(schedules=(sched,)), paths, gw)
+            with self.assertRaises(UserError) as ctx:
+                asyncio.run(runner.run_schedule_once("../../escape"))
+            self.assertEqual(ctx.exception.code, "EXPORT_PATH_ESCAPE")
+            self.assertEqual(gw.export_calls, [])
+
+    def test_incremental_export_does_not_advance_watermark_when_media_export_fails(self) -> None:
+        from telethon.errors import FloodWaitError
+
+        class _FailingExportGateway(_FakeScheduleGateway):
+            async def export_chat_incremental(self, chat_id: int, **kwargs: Any) -> dict[str, Any]:
+                raise FloodWaitError(request=None, capture=10)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = trigger_paths(
+                tmp,
+                environ={"TG_ROOT": tmp, "TG_WEBHOOK_ALLOW_HOSTS": "hooks.example.com"},
+            )
+            gw = _FailingExportGateway()
+            sched = ScheduledRule.from_dict(
+                {
+                    "name": "media-exp",
+                    "kind": "incremental_export",
+                    "chat_ids": [101],
+                    "interval_minutes": 15,
+                    "media": "all",
+                    "webhook": {"url": "https://hooks.example.com/exp"},
+                }
+            )
+            runner = ScheduleRunner(RulesDocument(schedules=(sched,)), paths, gw)
+            with self.assertLogs("tg-triggers", level="ERROR"):
+                results = asyncio.run(runner.run_due())
+            self.assertEqual(results, [])
+            self.assertEqual(runner.get_schedule_state("media-exp"), {})
 
 
 if __name__ == "__main__":

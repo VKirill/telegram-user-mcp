@@ -535,6 +535,11 @@ class ChatActionsService:
         revoke = bool(getattr(args, "revoke", True))
         log.debug("delete entry count=%d revoke=%s", len(ids), revoke)
         peer, _, _ = await self._gateway.resolve(args.target)
+        if not revoke and self._gateway.is_channel_peer(peer):
+            raise UserError(
+                "revoke=false (delete for self only) is not supported in channels or supergroups"
+            )
+        await self._gateway.verify_messages_in_peer(peer, ids)
         record: dict[str, Any] = dict(
             operation="delete",
             target=args.target,
@@ -876,18 +881,19 @@ class PollsService:
             poll_hash=poll_data.get("hash", 0),
         )
         res = _enrich_poll_results(res, poll_data["answers"])
-        emit(
-            dict(
-                target=args.target,
-                message_id=args.message_id,
-                poll_id=poll_data.get("id"),
-                question=poll_data.get("question"),
-                closed=poll_data.get("closed"),
-                quiz=poll_data.get("quiz"),
-                multiple_choice=poll_data.get("multiple_choice"),
-                **res,
-            )
-        )
+        payload: dict[str, Any] = {
+            "target": args.target,
+            "message_id": args.message_id,
+            "poll_id": poll_data.get("id"),
+            "question": poll_data.get("question"),
+            "closed": poll_data.get("closed"),
+            "quiz": poll_data.get("quiz"),
+            "multiple_choice": poll_data.get("multiple_choice"),
+        }
+        payload.update(res)
+        if payload.get("poll_id") is None:
+            payload["poll_id"] = poll_data.get("id")
+        emit(payload)
 
 
 class WebAppService:

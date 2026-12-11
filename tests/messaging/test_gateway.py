@@ -199,6 +199,9 @@ class ChatActionsGatewayTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_forward_delete_pin_unpin_and_mark_read(self):
         client = AsyncMock(return_value='ok')
+        client.get_messages = AsyncMock(
+            return_value=[SimpleNamespace(id=5), SimpleNamespace(id=6)]
+        )
         client.delete_messages = AsyncMock(return_value='deleted')
         client.send_read_acknowledge = AsyncMock(return_value=True)
         gw = MessagesGateway(client)
@@ -225,6 +228,7 @@ class ChatActionsGatewayTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(fwd_req.noforwards)
 
         await gw.delete_messages(to_peer, [5, 6], revoke=False)
+        client.get_messages.assert_awaited_once_with(to_peer, ids=[5, 6])
         client.delete_messages.assert_awaited_once_with(to_peer, [5, 6], revoke=False)
 
         await gw.pin_message(to_peer, 9, notify=True, pm_oneside=True)
@@ -242,6 +246,44 @@ class ChatActionsGatewayTest(unittest.IsolatedAsyncioTestCase):
         client.send_read_acknowledge.assert_awaited_once_with(
             to_peer, max_id=42, clear_mentions=True, clear_reactions=True
         )
+
+    async def test_delete_messages_verifies_ownership_and_rejects_channel_no_revoke(self):
+        user_peer = types.InputPeerUser(100, 200)
+        chat_peer = types.InputPeerChat(300)
+        chan_peer = types.InputPeerChannel(400, 500)
+
+        # Missing message (None returned by Telethon when ID belongs to another dialog)
+        client = AsyncMock()
+        client.get_messages = AsyncMock(return_value=[SimpleNamespace(id=5, chat_id=100), None])
+        client.delete_messages = AsyncMock()
+        gw = MessagesGateway(client)
+        with self.assertRaises(UserError):
+            await gw.delete_messages(user_peer, [5, 6], revoke=True)
+        client.delete_messages.assert_not_called()
+
+        # Message with foreign chat_id returned
+        client.get_messages = AsyncMock(
+            return_value=[SimpleNamespace(id=5, chat_id=100), SimpleNamespace(id=6, chat_id=999)]
+        )
+        with self.assertRaises(UserError):
+            await gw.delete_messages(user_peer, [5, 6], revoke=True)
+        client.delete_messages.assert_not_called()
+
+        # Basic group: wrong chat_id rejected before delete
+        client.get_messages = AsyncMock(return_value=[SimpleNamespace(id=7, chat_id=-999)])
+        with self.assertRaises(UserError):
+            await gw.delete_messages(chat_peer, [7], revoke=True)
+        client.delete_messages.assert_not_called()
+
+        # Channel / supergroup: revoke=False rejected before any delete
+        client.get_messages = AsyncMock(return_value=[SimpleNamespace(id=8, chat_id=-1000000000400)])
+        with self.assertRaises(UserError):
+            await gw.delete_messages(chan_peer, [8], revoke=False)
+        client.delete_messages.assert_not_called()
+
+        # Channel / supergroup: revoke=True with valid message succeeds
+        await gw.delete_messages(chan_peer, [8], revoke=True)
+        client.delete_messages.assert_awaited_once_with(chan_peer, [8], revoke=True)
 
 
 class DraftsReactionsPollsWebAppGatewayTest(unittest.IsolatedAsyncioTestCase):
