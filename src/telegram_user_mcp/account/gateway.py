@@ -193,12 +193,14 @@ class AccountGateway:
         res = await self._client(functions.messages.GetDialogFiltersRequest())
         folders = [item for item in (getattr(res, "filters", res) or ())
                    if not isinstance(item, types.DialogFilterDefault)]
-        named = [(item, extract_text(item.title).strip().casefold()) for item in folders]
-        matches = (
-            [item for item in folders if str(item.id) == needle]
-            or [item for item, name in named if name == needle]
-            or [item for item, name in named if needle in name]
-        )
+        if needle.isdigit():
+            matches = [item for item in folders if str(item.id) == needle]
+        else:
+            named = [(item, extract_text(item.title).strip().casefold()) for item in folders]
+            matches = (
+                [item for item, name in named if name == needle]
+                or [item for item, name in named if needle in name]
+            )
         if not matches:
             raise UserError(f"Chat folder not found: {folder_query}")
         if len(matches) != 1:

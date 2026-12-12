@@ -57,6 +57,16 @@ class FolderAssignmentTests(unittest.IsolatedAsyncioTestCase):
         for query, folder in ((" WORK ", self.filters[0]), ("3", self.filters[1])):
             self.assertEqual((await self.assign(query))["folder_id"], folder.id)
 
+    async def test_missing_folder_id_never_matches_a_title(self):
+        self.folder("Projects 2026")
+        self.folder("27")
+        self.folder("Source", [self.peer], groups=True)
+        for query in ("26", "27"):
+            for execute in (False, True):
+                with self.subTest(query=query, execute=execute), self.assertRaisesRegex(UserError, "not found"):
+                    await self.assign(query, execute)
+        self.assertEqual(self.updates, [])
+
     async def test_full_folder_never_evicts_or_removes_from_source(self):
         peers = [types.InputPeerChat(i + 1) for i in range(198)]
         dest = self.folder("Full", peers)
