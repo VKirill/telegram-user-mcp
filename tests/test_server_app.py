@@ -24,10 +24,13 @@ from telegram_user_mcp.triggers.tools import InboundHookDispatcher
 
 
 class ServerAppTests(unittest.TestCase):
-    def test_tool_order_has_all_38_tools(self):
+    def test_tool_order_has_all_40_tools(self):
         app = build_app(local=False)
         names = [t["name"] for t in app.tool_list()]
-        self.assertEqual(len(names), 38)
+        self.assertEqual(len(names), 40)
+        self.assertEqual(len(set(names)), 40)
+        self.assertEqual(names.count("telegram_folder_assign"), 1)
+        self.assertEqual(names.count("telegram_archive_peers"), 1)
         self.assertEqual(tuple(names), TOOL_ORDER)
         self.assertEqual(
             names[:18],
@@ -78,6 +81,8 @@ class ServerAppTests(unittest.TestCase):
             "telegram_draft_save",
             "telegram_open_webapp",
             "telegram_folders",
+            "telegram_folder_assign",
+            "telegram_archive_peers",
             "telegram_topics",
             "video_note",
             "reply_to",

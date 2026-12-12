@@ -60,6 +60,8 @@ class AccountToolsTests(unittest.TestCase):
                 "telegram_history",
                 "telegram_info",
                 "telegram_folders",
+                "telegram_folder_assign",
+                "telegram_archive_peers",
                 "telegram_topics",
             },
         )

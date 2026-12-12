@@ -46,6 +46,8 @@ TOOL_ORDER: tuple[str, ...] = (
     "telegram_export_status",
     "telegram_export_cancel",
     "telegram_folders",
+    "telegram_folder_assign",
+    "telegram_archive_peers",
     "telegram_topics",
     "telegram_forward",
     "telegram_delete",
@@ -73,7 +75,7 @@ FILES_HTTP = (
 )
 
 INSTRUCTIONS_TEMPLATE = """Tools for the owner's own Telegram account (a user account, not a bot).
-- Every write or credential-minting action (telegram_post, telegram_send_file, telegram_rich_send, telegram_rich_edit, telegram_edit, telegram_unschedule, telegram_click, telegram_forward, telegram_delete, telegram_pin, telegram_mark_read, telegram_draft_save, telegram_react, telegram_poll_create, telegram_poll_vote, telegram_open_webapp, telegram_webhook_create, telegram_webhook_update, telegram_webhook_delete, and telegram_webhook_test with deliver=true) is a dry run unless execute=true. Show the dry run to the user and pass execute=true only when the user asked for that exact action.
+- Every write or credential-minting action (telegram_post, telegram_send_file, telegram_rich_send, telegram_rich_edit, telegram_edit, telegram_unschedule, telegram_click, telegram_folder_assign, telegram_archive_peers, telegram_forward, telegram_delete, telegram_pin, telegram_mark_read, telegram_draft_save, telegram_react, telegram_poll_create, telegram_poll_vote, telegram_open_webapp, telegram_webhook_create, telegram_webhook_update, telegram_webhook_delete, and telegram_webhook_test with deliver=true) is a dry run unless execute=true. Show the dry run to the user and pass execute=true only when the user asked for that exact action.
 - Plain text goes through telegram_post; it understands **bold**, __italic__, ~~strike~~, `code`, ```code blocks``` and [text](url) (a single *asterisk* stays as is, no spoilers). Structured posts (headings, tables, lists, collapsible details, formulas, media galleries) go through telegram_rich_send with rich Markdown; edit them with telegram_rich_edit. Test a new layout in Saved Messages (target "me") first. In a long rich post Telegram apps show about the first 8 000 characters and the rest behind "Show more"; the tools read and export the whole text. The hard limit is 32 768 characters of text: longer posts are refused with RICH_MESSAGE_TEXT_TOO_LONG, so split them.
 - FILES_RULE
 - Replies and video notes: pass reply_to on telegram_post, telegram_send_file, telegram_rich_send, or telegram_draft_save to reply to a message; pass video_note=true on telegram_send_file to send one square MP4 as a round video note.

@@ -314,7 +314,7 @@ class TestArchitecture(unittest.TestCase):
             "import telegram_user_mcp.infrastructure.mcp.http; "
             "import telegram_user_mcp.infrastructure.webhooks; "
             "app = sa.build_app(local=False); "
-            "assert len(app.tool_list()) == 38; "
+            "assert len(app.tool_list()) == 40; "
             "assert 'telethon' not in sys.modules, 'telethon was imported in server process'"
         )
         proc = subprocess.run(

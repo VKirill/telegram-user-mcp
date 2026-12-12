@@ -86,6 +86,39 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
             argv=lambda a: ["folders"],
         ),
         ToolSpec(
+            name="telegram_folder_assign",
+            description="Place a chat into a Telegram folder by folder title or ID (optionally removing it from other folders). Dry-run unless execute: true.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "@username, t.me chat link or numeric id"},
+                    "folder": {"type": "string", "description": "Folder title (e.g. 'Клиенты', 'Лиды и Ads', 'Команда', 'Личное', 'Сообщества', 'Моё') or numeric ID"},
+                    "keep_others": {"type": "boolean", "description": "If true, do not remove this chat from other custom folders"},
+                    "execute": {"type": "boolean", "description": "Must be true to apply; otherwise dry-run"},
+                },
+                "required": ["target", "folder"],
+            },
+            argv=lambda a: ["folder-assign", str(a["target"]), "--folder", str(a["folder"])]
+            + (["--keep-others"] if a.get("keep_others") else [])
+            + (["--execute"] if a.get("execute") else []),
+        ),
+        ToolSpec(
+            name="telegram_archive_peers",
+            description="Archive (or unarchive with unarchive: true) one or more chats out of the global All Chats list while keeping them inside custom folders. Dry-run unless execute: true.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "targets": {"type": "array", "items": {"type": "string"}, "description": "List of @username, t.me links or numeric chat IDs"},
+                    "unarchive": {"type": "boolean", "description": "If true, move chats back from Archive into All Chats"},
+                    "execute": {"type": "boolean", "description": "Must be true to apply; otherwise dry-run"},
+                },
+                "required": ["targets"],
+            },
+            argv=lambda a: ["archive", *[str(x) for x in (a.get("targets") or [])]]
+            + (["--unarchive"] if a.get("unarchive") else [])
+            + (["--execute"] if a.get("execute") else []),
+        ),
+        ToolSpec(
             name="telegram_topics",
             description="List forum topics in a supergroup/forum chat, optionally filtered by query.",
             input_schema={

@@ -48,6 +48,29 @@ async def _run_folders(client: Any, args: Any, paths: Any) -> None:
     await FoldersService(AccountGateway(client)).list()
 
 
+async def _run_folder_assign(client: Any, args: Any, paths: Any) -> None:
+    from .gateway import AccountGateway
+
+    await FoldersService(AccountGateway(client)).assign(
+        args.target,
+        args.folder,
+        remove_from_others=not args.keep_others,
+        execute=bool(args.execute),
+        messages_gw=messaging.MessagesGateway(client),
+    )
+
+
+async def _run_archive(client: Any, args: Any, paths: Any) -> None:
+    from .gateway import AccountGateway
+
+    await FoldersService(AccountGateway(client)).archive(
+        list(args.targets),
+        unarchive=bool(args.unarchive),
+        execute=bool(args.execute),
+        messages_gw=messaging.MessagesGateway(client),
+    )
+
+
 async def _run_topics(client: Any, args: Any, paths: Any) -> None:
     from .gateway import AccountGateway
 
@@ -84,6 +107,21 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     )
     subparsers.add_parser("folders").set_defaults(
         command_spec=CommandSpec(name="folders", flow="authorized", run=_run_folders)
+    )
+    fassign_parser = subparsers.add_parser("folder-assign")
+    fassign_parser.add_argument("target", help="t.me link, @username, or chat ID")
+    fassign_parser.add_argument("--folder", required=True, help="Target folder title or numeric ID")
+    fassign_parser.add_argument("--keep-others", action="store_true", help="Keep chat in other folders too")
+    fassign_parser.add_argument("--execute", action="store_true", help="Apply change (dry-run by default)")
+    fassign_parser.set_defaults(
+        command_spec=CommandSpec(name="folder-assign", flow="authorized", run=_run_folder_assign)
+    )
+    arch_parser = subparsers.add_parser("archive")
+    arch_parser.add_argument("targets", nargs="+", help="One or more @username, link, or chat IDs")
+    arch_parser.add_argument("--unarchive", action="store_true", help="Move back from Archive to All Chats")
+    arch_parser.add_argument("--execute", action="store_true", help="Apply change (dry-run by default)")
+    arch_parser.set_defaults(
+        command_spec=CommandSpec(name="archive", flow="authorized", run=_run_archive)
     )
     topics_parser = subparsers.add_parser("topics")
     topics_parser.add_argument("target", help="t.me link, @username, or chat ID of a forum")

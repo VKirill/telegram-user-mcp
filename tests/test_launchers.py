@@ -183,7 +183,7 @@ class TestLaunchers(unittest.TestCase):
         self.assertEqual(len(responses), 3)
         self.assertEqual(responses[0]["result"]["serverInfo"]["name"], "telegram-main")
         tools = responses[1]["result"]["tools"]
-        self.assertEqual(len(tools), 38)
+        self.assertEqual(len(tools), 40)
         self.assertIn("rules", responses[2]["result"]["content"][0]["text"])
         self.assertIn("DEBUG", proc.stderr)
         self.assertIn("telegram_webhook_list", proc.stderr)

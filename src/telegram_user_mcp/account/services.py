@@ -341,7 +341,7 @@ class FoldersService:
         self._gateway = gateway
         self._log = get_logger(__name__)
 
-    async def list(self) -> list[dict[str, Any]]:
+    async def list(self) -> Sequence[dict[str, Any]]:
         """Fetch dialog filters, emit each record and summary, and return the list."""
         records = await self._gateway.get_dialog_filters()
         for record in records:
@@ -382,6 +382,53 @@ class FoldersService:
             len(resolved),
         )
         return resolved
+
+    async def assign(
+        self,
+        target: str,
+        folder: str,
+        *,
+        remove_from_others: bool = True,
+        execute: bool = False,
+        messages_gw: Any,
+    ) -> dict[str, Any]:
+        """Resolve target peer and assign it to a chat folder."""
+        peer, _, _ = await messages_gw.resolve(target)
+        entity = await self._gateway.get_entity(peer)
+        input_peer = await self._gateway.client.get_input_entity(entity)
+        peer_id = self._gateway.peer_id(entity)
+        result = await self._gateway.assign_peer_to_folder(
+            input_peer,
+            peer_id,
+            folder,
+            remove_from_others=remove_from_others,
+            execute=execute,
+        )
+        emit(result)
+        return result
+
+    async def archive(
+        self,
+        targets: Sequence[str],
+        *,
+        unarchive: bool = False,
+        execute: bool = False,
+        messages_gw: Any,
+    ) -> dict[str, Any]:
+        """Resolve target peers and archive or unarchive them."""
+        resolved_pairs: list[tuple[Any, int]] = []
+        for t in targets:
+            peer, _, _ = await messages_gw.resolve(t)
+            entity = await self._gateway.get_entity(peer)
+            input_peer = await self._gateway.client.get_input_entity(entity)
+            resolved_pairs.append((input_peer, self._gateway.peer_id(entity)))
+        result = await self._gateway.archive_peers(
+            resolved_pairs,
+            unarchive=unarchive,
+            execute=execute,
+        )
+        emit(result)
+        return result
 
 
 class TopicsService:
