@@ -98,9 +98,10 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
                 },
                 "required": ["target", "folder"],
             },
-            argv=lambda a: ["folder-assign", str(a["target"]), "--folder", str(a["folder"])]
-            + (["--keep-others"] if a.get("keep_others") else [])
-            + (["--execute"] if a.get("execute") else []),
+            argv=lambda a: ["folder-assign", f"--folder={a['folder']}"]
+            + (["--keep-others"] if a.get("keep_others") is True else [])
+            + (["--execute"] if a.get("execute") is True else [])
+            + ["--", str(a["target"])],
         ),
         ToolSpec(
             name="telegram_archive_peers",
@@ -114,9 +115,10 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
                 },
                 "required": ["targets"],
             },
-            argv=lambda a: ["archive", *[str(x) for x in (a.get("targets") or [])]]
-            + (["--unarchive"] if a.get("unarchive") else [])
-            + (["--execute"] if a.get("execute") else []),
+            argv=lambda a: ["archive"]
+            + (["--unarchive"] if a.get("unarchive") is True else [])
+            + (["--execute"] if a.get("execute") is True else [])
+            + ["--", *map(str, a["targets"])],
         ),
         ToolSpec(
             name="telegram_topics",

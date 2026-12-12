@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from copy import copy
 from dataclasses import dataclass
 from typing import Any
 
 from telethon import errors, functions, types, utils
 
+from telegram_user_mcp.infrastructure.errors import UserError
 from telegram_user_mcp.infrastructure.logging import get_logger
 
 from .models import (
@@ -20,6 +22,8 @@ from .models import (
 )
 
 log = get_logger(__name__)
+
+_FOLDER_INCLUDE_LIMIT = 198
 
 
 @dataclass(frozen=True)
@@ -98,14 +102,13 @@ class AccountGateway:
         except errors.PasswordHashInvalidError as exc:
             raise PasswordInvalid("Wrong password") from exc
 
-    async def _resolve_peer_ids(self, peers: Any) -> list[int]:
-        if not peers:
-            return []
-        resolved: list[int] = []
+    async def _peer_entries(self, peers: Any) -> list[tuple[Any, int | None]]:
+        resolved: list[tuple[Any, int | None]] = []
         me_id: int | None = None
         me_fetched = False
-        for peer in peers:
+        for peer in peers or ():
             if isinstance(peer, types.InputPeerEmpty):
+                resolved.append((peer, None))
                 continue
             if isinstance(peer, types.InputPeerSelf):
                 if not me_fetched:
@@ -117,11 +120,13 @@ class AccountGateway:
                         except TypeError:
                             raw_me_id = getattr(me, "id", None)
                             me_id = int(raw_me_id) if raw_me_id is not None else None
-                if me_id is not None:
-                    resolved.append(me_id)
+                resolved.append((peer, me_id))
                 continue
-            resolved.append(int(utils.get_peer_id(peer)))
+            resolved.append((peer, self.peer_id(peer)))
         return resolved
+
+    async def _resolve_peer_ids(self, peers: Any) -> list[int]:
+        return [pid for _, pid in await self._peer_entries(peers) if pid is not None]
 
     async def get_dialog_filters(self) -> list[dict[str, Any]]:
         """Fetch and normalize the account's chat folders (dialog filters)."""
@@ -182,30 +187,23 @@ class AccountGateway:
         execute: bool = False,
     ) -> dict[str, Any]:
         """Add input_peer into a matching DialogFilter (and optionally remove from other non-matching filters)."""
-        needle = str(folder_query).strip()
-        needle_low = needle.lower()
+        needle = folder_query.strip().casefold()
+        if not needle:
+            raise UserError("Chat folder title or ID is required")
         res = await self._client(functions.messages.GetDialogFiltersRequest())
-        raw_filters = list(getattr(res, "filters", res) or ())
-        target_filter = None
-        for item in raw_filters:
-            if isinstance(item, types.DialogFilterDefault):
-                continue
-            ttl = extract_text(getattr(item, "title", "")).strip()
-            fid = getattr(item, "id", None)
-            if (ttl and ttl.lower() == needle_low) or (fid is not None and str(fid) == needle):
-                target_filter = item
-                break
-        if target_filter is None:
-            for item in raw_filters:
-                if isinstance(item, types.DialogFilterDefault):
-                    continue
-                ttl = extract_text(getattr(item, "title", "")).strip()
-                if ttl and needle_low in ttl.lower():
-                    target_filter = item
-                    break
-        if target_filter is None:
-            from telegram_user_mcp.infrastructure.errors import UserError
+        folders = [item for item in (getattr(res, "filters", res) or ())
+                   if not isinstance(item, types.DialogFilterDefault)]
+        named = [(item, extract_text(item.title).strip().casefold()) for item in folders]
+        matches = (
+            [item for item in folders if str(item.id) == needle]
+            or [item for item, name in named if name == needle]
+            or [item for item, name in named if needle in name]
+        )
+        if not matches:
             raise UserError(f"Chat folder not found: {folder_query}")
+        if len(matches) != 1:
+            raise UserError("Ambiguous chat folder title; use the folder ID")
+        target_filter = matches[0]
 
         target_id = int(getattr(target_filter, "id"))
         target_title = extract_text(getattr(target_filter, "title", "")).strip()
@@ -213,24 +211,31 @@ class AccountGateway:
         inc_ids = await self._resolve_peer_ids(inc_list)
         already_in = peer_id in inc_ids
 
-        removed_from: list[str] = []
-        filters_to_remove_from: list[tuple[Any, list[Any]]] = []
-        if remove_from_others:
-            for item in raw_filters:
-                if isinstance(item, types.DialogFilterDefault) or getattr(item, "id", None) == target_id:
-                    continue
-                other_inc = list(getattr(item, "include_peers", None) or ())
-                other_ids = await self._resolve_peer_ids(other_inc)
-                if peer_id in other_ids:
-                    kept_peers = [p for p, pid in zip(other_inc, other_ids) if pid != peer_id]
-                    other_pins = list(getattr(item, "pinned_peers", None) or ())
-                    pin_ids = await self._resolve_peer_ids(other_pins)
-                    kept_pins = [p for p, pid in zip(other_pins, pin_ids) if pid != peer_id]
-                    item.include_peers = kept_peers
-                    item.pinned_peers = kept_pins
-                    filters_to_remove_from.append((item, kept_peers))
-                    removed_from.append(extract_text(getattr(item, "title", "")).strip())
+        if not already_in and len(inc_list) >= _FOLDER_INCLUDE_LIMIT:
+            raise UserError(f"Chat folder is full (limit {_FOLDER_INCLUDE_LIMIT}); no folders changed")
 
+        removals = []
+        if remove_from_others:
+            for item in folders:
+                if item.id == target_id:
+                    continue
+                entries = await self._peer_entries(item.include_peers)
+                kept = [p for p, pid in entries if pid != peer_id]
+                if len(kept) == len(entries):
+                    continue
+                # Telegram does not accept an empty manual folder.
+                if not kept and not any(getattr(item, flag, False) for flag in (
+                    "broadcasts", "bots", "groups", "contacts", "non_contacts",
+                )):
+                    continue
+                updated = copy(item)
+                updated.include_peers = kept
+                updated.pinned_peers = [
+                    p for p, pid in await self._peer_entries(item.pinned_peers) if pid != peer_id
+                ]
+                removals.append(updated)
+
+        log.debug("folder assignment execute=%s add=%s removals=%d", execute, not already_in, len(removals))
         if not execute:
             return {
                 "operation": "folder_assign",
@@ -239,27 +244,18 @@ class AccountGateway:
                 "folder_id": target_id,
                 "folder_title": target_title,
                 "already_included": already_in,
-                "will_remove_from": removed_from,
+                "will_remove_from": [extract_text(item.title).strip() for item in removals],
             }
 
         if not already_in:
-            pin_ids = set(await self._resolve_peer_ids(getattr(target_filter, "pinned_peers", None)))
-            if len(inc_list) >= 198:
-                trimmed = []
-                dropped = False
-                for p, pid in zip(inc_list, inc_ids):
-                    if not dropped and pid not in pin_ids:
-                        dropped = True
-                        continue
-                    trimmed.append(p)
-                inc_list = trimmed
-            inc_list.append(input_peer)
-            target_filter.include_peers = inc_list
-            await self._client(functions.messages.UpdateDialogFilterRequest(id=target_id, filter=target_filter))
+            updated = copy(target_filter)
+            updated.include_peers = [*inc_list, input_peer]
+            await self._update_folder(updated)
 
-        for other_item, _ in filters_to_remove_from:
-            if other_item.include_peers or getattr(other_item, "broadcasts", False) or getattr(other_item, "bots", False) or getattr(other_item, "groups", False) or getattr(other_item, "contacts", False):
-                await self._client(functions.messages.UpdateDialogFilterRequest(id=int(other_item.id), filter=other_item))
+        removed_from = []
+        for item in removals:
+            await self._update_folder(item)
+            removed_from.append(extract_text(item.title).strip())
 
         return {
             "operation": "folder_assign",
@@ -269,6 +265,10 @@ class AccountGateway:
             "folder_title": target_title,
             "removed_from": removed_from,
         }
+
+    async def _update_folder(self, folder: Any) -> None:
+        if not await self._client(functions.messages.UpdateDialogFilterRequest(id=folder.id, filter=folder)):
+            raise UserError(f"Telegram did not confirm the update to folder {folder.id}")
 
     async def archive_peers(
         self,

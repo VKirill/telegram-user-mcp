@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 from telethon import errors, functions, types
 
+from telegram_user_mcp.infrastructure.errors import UserError
 from telegram_user_mcp.account.gateway import AccountGateway
 from telegram_user_mcp.account.models import (
     CodeExpired,
@@ -15,6 +16,91 @@ from telegram_user_mcp.account.models import (
     PasswordInvalid,
     PasswordNeeded,
 )
+
+
+class FolderAssignmentTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.peer = types.InputPeerUser(55, 0)
+        self.filters = []
+        self.updates = []
+
+        async def rpc(req):
+            if isinstance(req, functions.messages.GetDialogFiltersRequest):
+                return types.messages.DialogFilters(filters=self.filters)
+            self.assertIsInstance(req, functions.messages.UpdateDialogFilterRequest)
+            self.updates.append(req)
+            return True
+
+        self.client = AsyncMock(side_effect=rpc)
+        self.gateway = AccountGateway(self.client)
+
+    def folder(self, title, included=(), pinned=(), **flags):
+        folder = types.DialogFilter(
+            id=len(self.filters) + 2, title=types.TextWithEntities(title, []),
+            include_peers=list(included), pinned_peers=list(pinned), exclude_peers=[], **flags,
+        )
+        self.filters.append(folder)
+        return folder
+
+    async def assign(self, title, execute=False):
+        return await self.gateway.assign_peer_to_folder(self.peer, 55, title, execute=execute)
+
+    async def test_empty_and_ambiguous_names_do_not_write(self):
+        self.folder("Work")
+        self.folder("Work group")
+        self.folder("Work group")
+        for query in ("  ", "wor", "work group"):
+            for execute in (False, True):
+                with self.subTest(query=query, execute=execute), self.assertRaises(UserError):
+                    await self.assign(query, execute)
+        self.assertEqual(self.updates, [])
+        for query, folder in ((" WORK ", self.filters[0]), ("3", self.filters[1])):
+            self.assertEqual((await self.assign(query))["folder_id"], folder.id)
+
+    async def test_full_folder_never_evicts_or_removes_from_source(self):
+        peers = [types.InputPeerChat(i + 1) for i in range(198)]
+        dest = self.folder("Full", peers)
+        self.folder("Source", [self.peer], groups=True)
+        for execute in (False, True):
+            with self.subTest(execute=execute), self.assertRaisesRegex(UserError, "full"):
+                await self.assign("Full", execute)
+        self.assertEqual(self.updates, [])
+        self.assertEqual(dest.include_peers, peers)
+
+    async def test_removal_preserves_unmatched_entries_in_both_lists(self):
+        self.folder("Work")
+        empty, other = types.InputPeerEmpty(), types.InputPeerChat(123)
+        entries = [empty, self.peer, other]
+        source = self.folder("Old", entries, entries)
+        preview = await self.assign("Work")
+        self.assertEqual(preview["will_remove_from"], ["Old"])
+        self.assertEqual(self.updates, [])
+        self.assertEqual(source.include_peers, entries)
+        result = await self.assign("Work", True)
+        self.assertEqual(result["removed_from"], ["Old"])
+        dest, updated = (req.filter for req in self.updates)
+        self.assertEqual(dest.include_peers, [self.peer])
+        self.assertEqual(updated.id, source.id)
+        self.assertEqual(updated.include_peers, [empty, other])
+        self.assertEqual(updated.pinned_peers, [empty, other])
+
+    async def test_last_chat_in_manual_folder_is_not_reported_removed(self):
+        self.folder("Work", [self.peer])
+        source = self.folder("Manual", [self.peer])
+        self.assertEqual((await self.assign("Work"))["will_remove_from"], [])
+        result = await self.assign("Work", True)
+        self.assertEqual(result["status"], "unchanged")
+        self.assertEqual(result["removed_from"], [])
+        self.assertEqual(source.include_peers, [self.peer])
+        self.assertEqual(self.updates, [])
+
+    async def test_unconfirmed_removal_is_not_success(self):
+        self.folder("Work", [self.peer])
+        self.folder("Source", [self.peer], non_contacts=True)
+        self.assertEqual((await self.assign("Work"))["will_remove_from"], ["Source"])
+        self.client.side_effect = [types.messages.DialogFilters(filters=self.filters), False]
+        with self.assertRaisesRegex(UserError, "did not confirm"):
+            await self.assign("Work", True)
 
 
 class AccountGatewayTests(unittest.IsolatedAsyncioTestCase):

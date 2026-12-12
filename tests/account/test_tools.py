@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 
 from telegram_user_mcp.account.tools import tools
+from telegram_user_mcp.client_main import build_parser
 from telegram_user_mcp.infrastructure.client_process import ClientRunner, ToolContext
 from telegram_user_mcp.infrastructure.config import ServerConfig
 
@@ -94,6 +95,28 @@ class AccountToolsTests(unittest.TestCase):
             ],
         )
         self.assertEqual(history.argv({"target": "@x"}), ["history", "@x", "--limit", "100"])
+
+    def test_account_writes_parse_operands_as_data(self) -> None:
+        parser = build_parser()
+        targets = ["-100123", "--execute", "--unarchive"]
+        for execute in (False, True):
+            with self.subTest(execute=execute):
+                archive = self.by_name["telegram_archive_peers"].argv({
+                    "targets": targets, "execute": execute, "unarchive": execute,
+                })
+                args = parser.parse_args(archive)
+                self.assertEqual(args.targets, targets)
+                self.assertIs(args.execute, execute)
+                self.assertIs(args.unarchive, execute)
+
+                assign = self.by_name["telegram_folder_assign"].argv({
+                    "target": "--execute", "folder": "--keep-others", "execute": execute,
+                })
+                args = parser.parse_args(assign)
+                self.assertEqual(args.target, "--execute")
+                self.assertEqual(args.folder, "--keep-others")
+                self.assertIs(args.execute, execute)
+                self.assertFalse(args.keep_others)
 
     def test_status_dialogs_search_info_argv(self) -> None:
         self.assertEqual(self.by_name["telegram_status"].argv({}), ["status"])
