@@ -320,10 +320,10 @@ class SelectionTest(unittest.IsolatedAsyncioTestCase):
 
 
 class ScheduleAndButtonSafetyTest(unittest.IsolatedAsyncioTestCase):
-    async def test_schedule_change_dry_run_and_private_only(self):
+    async def test_schedule_change_dry_run_in_group_or_channel(self):
         msg = SimpleNamespace(
             id=10,
-            chat_id=1,
+            chat_id=-100123456,
             date=_utc_date("2026-12-01T10:00:00"),
             sender_id=1,
             raw_text="hi",
@@ -335,18 +335,12 @@ class ScheduleAndButtonSafetyTest(unittest.IsolatedAsyncioTestCase):
         )
         gateway = SimpleNamespace(
             resolve=AsyncMock(return_value=("peer", None, None)),
-            get_entity=AsyncMock(return_value=object()),
-            is_user=lambda _e: False,
             scheduled=AsyncMock(return_value=[msg]),
             send_scheduled_now=AsyncMock(),
             delete_scheduled=AsyncMock(),
             scheduled_record=lambda m: dict(id=m.id, chat_id=m.chat_id),
         )
         args = SimpleNamespace(target="@chan", id=[10], send_now=False, execute=False)
-        with self.assertRaises(UserError):
-            await ScheduleService(gateway).change(args)
-
-        gateway.is_user = lambda _e: True
         with contextlib.redirect_stdout(io.StringIO()) as out:
             await ScheduleService(gateway).change(args)
         result = json.loads(out.getvalue())

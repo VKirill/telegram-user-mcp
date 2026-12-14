@@ -22,7 +22,7 @@ Use it when the result needs data from the user's account or an action as the us
 | Whole chat with attachments | `telegram_export` (`webhook_url` optional) → `telegram_export_status` (→ `telegram_export_cancel`) |
 | Attachments | `telegram_download` (`webhook_url` optional), also media inside rich messages; each file comes with a `download_url` (remote server) or a local `downloaded_to` path (local install); the last line counts them |
 | Voice or video note to text | `telegram_transcribe` (`webhook_url` optional; `transcribe: true` in `telegram_export` does it for a whole chat) |
-| Plain text or reply to a private chat | `telegram_post` (`reply_to` optional): `**bold**`, `__italic__`, `~~strike~~`, `` `code` ``, `[text](url)`; a single `*` stays as is |
+| Plain text or reply to any writable chat | `telegram_post` (`reply_to` optional): `**bold**`, `__italic__`, `~~strike~~`, `` `code` ``, `[text](url)`; a single `*` stays as is |
 | Files, albums, voice, or video notes | `telegram_send_file` (`video_note: true` for one round MP4, `reply_to` optional): upload to a remote server or place in the outbox folder of a local install |
 | Formatted post: headings, tables, details | `telegram_rich_send` (`reply_to` optional), `telegram_rich_edit`; compose with the `telegram-rich-messages` skill |
 | Fix a sent message | `telegram_edit`: its text, or the caption of its photo or file (the picture stays). Never `telegram_rich_edit` on a message with a picture or file: Telegram erases the caption |

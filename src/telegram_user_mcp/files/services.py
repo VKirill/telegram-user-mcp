@@ -102,7 +102,7 @@ def validate_send(args: Any, outbox: Path) -> tuple[list[Path], Path | None]:
 
 
 class SendService:
-    """Send text and/or outbox files to a private chat with dry-run and receipts."""
+    """Send text and/or outbox files to any writable chat with dry-run and receipts."""
 
     def __init__(self, messages: Any, private: Path, outbox: Path) -> None:
         self._messages = messages
@@ -110,16 +110,28 @@ class SendService:
         self._outbox = outbox
 
     async def send(self, args: Any, files: list[Path], thumb: Path | None) -> None:
-        """Execute or dry-run a private-chat send."""
+        """Execute or dry-run a send to any writable chat."""
         peer, _, _ = await self._messages.resolve(args.target)
         recipient = await self._messages.get_entity(peer)
-        if not self._messages.is_user(recipient):
-            raise UserError("Sending is limited to private chats (a user or me)")
+        title = getattr(recipient, "title", None)
+        full_name = (
+            " ".join(
+                filter(
+                    None,
+                    (
+                        getattr(recipient, "first_name", None),
+                        getattr(recipient, "last_name", None),
+                    ),
+                )
+            )
+            or None
+        )
         who = dict(
             id=recipient.id,
-            username=recipient.username,
-            bot=bool(recipient.bot),
-            name=" ".join(filter(None, (recipient.first_name, recipient.last_name))) or None,
+            type=type(recipient).__name__,
+            username=getattr(recipient, "username", None),
+            bot=bool(getattr(recipient, "bot", False)),
+            name=title or full_name,
         )
         text = args.text or ""
         is_video_note = bool(getattr(args, "video_note", False))

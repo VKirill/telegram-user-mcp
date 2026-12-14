@@ -413,6 +413,57 @@ class SendStatusTests(unittest.IsolatedAsyncioTestCase):
                 schedule=None,
             )
 
+    async def test_send_allows_group_or_channel_with_title(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            private = tmp / "private"
+            private.mkdir()
+            outbox = tmp / "outbox"
+            outbox.mkdir()
+            group = SimpleNamespace(id=-1002772055472, title="Management", username=None)
+            gw = SimpleNamespace(
+                resolve=AsyncMock(return_value=("group_peer", None, None)),
+                get_entity=AsyncMock(return_value=group),
+                send_overrides=lambda _o: contextlib.nullcontext(),
+                send_message=AsyncMock(return_value=SimpleNamespace(id=501, file=None)),
+            )
+            svc = SendService(gw, private=private, outbox=outbox)
+            args = SimpleNamespace(
+                target="-1002772055472",
+                text="Report ready",
+                url=None,
+                execute=False,
+                at=None,
+                repeat=None,
+                protect=False,
+                silent=False,
+                as_document=False,
+                voice=False,
+                video_note=False,
+                reply_to=None,
+                delete_after=False,
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                await svc.send(args, [], None)
+            preview = json.loads(buf.getvalue().strip())
+            self.assertTrue(preview["dry_run"])
+            self.assertEqual(preview["recipient"]["id"], -1002772055472)
+            self.assertEqual(preview["recipient"]["name"], "Management")
+            self.assertFalse(preview["recipient"]["bot"])
+            gw.send_message.assert_not_called()
+
+            args.execute = True
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                await svc.send(args, [], None)
+            sent = json.loads(buf2.getvalue().strip())
+            self.assertEqual(sent["status"], "verified")
+            self.assertEqual(sent["recipient"]["name"], "Management")
+            gw.send_message.assert_awaited_once_with(
+                "group_peer", "Report ready", reply_to=None, silent=None, schedule=None
+            )
+
 
 class DownloadServiceTests(unittest.IsolatedAsyncioTestCase):
     # ported from client/tests/test_tg.py::Selection.test_download_never_trusts_filename_or_overwrites

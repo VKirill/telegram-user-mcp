@@ -191,7 +191,7 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
         ToolSpec(
             name="telegram_post",
             description=(
-                "Send a text message to a private chat (a user, or me for Saved Messages). "
+                "Send a text message to any chat the account can write to (user, group, channel, or me). "
                 "Formatting: **bold**, __italic__, ~~strike~~, `code`, [text](url); "
                 "for headings, tables and lists use telegram_rich_send. Send it now or "
                 "scheduled (at), optionally repeating (repeat) or protected from forwarding (protect). "
@@ -200,7 +200,7 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
             input_schema={
                 "type": "object",
                 "properties": {
-                    "target": {"type": "string", "description": "@username, user id, or me"},
+                    "target": {"type": "string", "description": "@username, chat id, or me"},
                     "text": {"type": "string"},
                     "silent": {"type": "boolean", "description": "true: no notification sound"},
                     "at": {
@@ -245,13 +245,13 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
         ToolSpec(
             name="telegram_unschedule",
             description=(
-                "Cancel scheduled messages in a private chat, or send them right now (send_now). "
+                "Cancel scheduled messages in a chat, or send them right now (send_now). "
                 "Without execute=true nothing changes: it shows which messages would be affected."
             ),
             input_schema={
                 "type": "object",
                 "properties": {
-                    "target": {"type": "string", "description": "@username, user id, or me"},
+                    "target": {"type": "string", "description": "@username, chat id, or me"},
                     "ids": {"type": "array", "items": {"type": "integer"}, "description": "Ids from telegram_scheduled"},
                     "send_now": {"type": "boolean", "description": "true: send now instead of cancelling"},
                     "execute": {"type": "boolean", "description": "true: really do it"},

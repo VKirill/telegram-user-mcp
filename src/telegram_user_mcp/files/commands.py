@@ -35,9 +35,9 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     """Register send and download subcommands on the root CLI parser."""
     p = subparsers.add_parser(
         "send",
-        help="Send text and/or files to a private chat; dry-run unless --execute",
+        help="Send text and/or files to a chat; dry-run unless --execute",
     )
-    p.add_argument("target", help="@username, user ID, or me (private chats only)")
+    p.add_argument("target", help="@username, chat ID, or me")
     p.add_argument("--text", help="Message text, or caption of the first file")
     p.add_argument(
         "--file",

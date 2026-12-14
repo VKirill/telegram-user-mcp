@@ -256,7 +256,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         "unschedule",
         help="Cancel (or send now) scheduled messages; dry-run unless --execute",
     )
-    p.add_argument("target", help="@username, user ID, or me (private chats only)")
+    p.add_argument("target", help="@username, chat ID, or me")
     p.add_argument(
         "--id",
         type=positive,

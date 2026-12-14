@@ -420,15 +420,10 @@ class ScheduleService:
         emit(dict(scheduled=len(messages)))
 
     async def change(self, args: Any) -> None:
-        """Send now or cancel scheduled messages in a private chat."""
+        """Send now or cancel scheduled messages in a chat."""
         peer, message_id, topic = await self._gateway.resolve(args.target)
         if message_id or topic:
             raise UserError("Use a chat target (@username, ID or me), not a message link")
-        entity = await self._gateway.get_entity(peer)
-        if not self._gateway.is_user(entity):
-            raise UserError(
-                "Scheduled-message changes are limited to private chats (a user or me)"
-            )
         messages = sorted(
             await self._gateway.scheduled(peer),
             key=lambda m: (m.date.timestamp() if getattr(m, "date", None) else 0, m.id),

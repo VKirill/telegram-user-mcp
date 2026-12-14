@@ -10,8 +10,8 @@
 | `telegram_history` | One chat's messages, newest first, with the buttons under each; `limit`, `search`, `after`, `before` |
 | `telegram_info` | Details of a chat, channel or user |
 | `telegram_download` | Attachments of a post (with `album`) or a chat's latest messages; returns `download_url` per file; optional `webhook_url` callback |
-| `telegram_post` | Send text to a private chat, now or scheduled, optionally repeating, protected, or as a `reply_to` (dry-run unless `execute: true`) |
-| `telegram_send_file` | Send up to 10 files to a private chat as an album, or one `voice` / round `video_note`, with caption, thumbnail, `reply_to`, scheduled or protected (dry-run unless `execute: true`) |
+| `telegram_post` | Send text to any writable chat (user, group, channel, or `me`), now or scheduled, optionally repeating, protected, or as a `reply_to` (dry-run unless `execute: true`) |
+| `telegram_send_file` | Send up to 10 files to any writable chat as an album, or one `voice` / round `video_note`, with caption, thumbnail, `reply_to`, scheduled or protected (dry-run unless `execute: true`) |
 | `telegram_scheduled` | List a chat's scheduled messages with send time and repeat period |
 | `telegram_unschedule` | Cancel scheduled messages, or send them now (dry-run unless `execute: true`) |
 | `telegram_transcribe` | Telegram's speech-to-text for a voice or video message; optional `webhook_url` callback |

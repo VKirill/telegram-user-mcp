@@ -204,7 +204,7 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
         "its name in files. Or pass a direct http(s) link in url and the server downloads it itself."
     )
     sf_desc = (
-        "Send files (video, photo, documents) to a private chat as the account owner. "
+        "Send files (video, photo, documents) to any chat the account can write to as the account owner. "
         + howto
         + " Up to 10 files per call (one album), up to 2000 MB each. Can be scheduled (at) and "
         "protected from forwarding (protect). "
@@ -244,7 +244,7 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
             input_schema={
                 "type": "object",
                 "properties": {
-                    "target": {"type": "string", "description": "@username, user id, or me"},
+                    "target": {"type": "string", "description": "@username, chat id, or me"},
                     "files": {
                         "type": "array",
                         "items": {"type": "string"},
