@@ -25,6 +25,7 @@ from ..infrastructure.file_version import FileVersion, file_version, read_versio
 from ..infrastructure.logging import get_logger
 from ..infrastructure.webhooks import deliver_webhook
 from .models import (
+    BB_SIGNING_ENV,
     RulesDocument,
     ScheduledRule,
     TriggerEvent,
@@ -355,6 +356,13 @@ class RuleEngine:
             if revoked.is_set():
                 return {**stale, "argv": argv_dispatched}
             wh = rule.webhook
+            if wh.secret_env == BB_SIGNING_ENV and (
+                len(os.environ.get(BB_SIGNING_ENV, "").strip()) < 32
+                or wh.url != os.environ.get("TG_BB_WEBHOOK_URL")
+                or wh.payload_mode != "metadata"
+            ):
+                log.error("BB Inbox destination or signing key unavailable for rule=%s", rule.name)
+                return {"rule": rule.name, "event": event.event_type, "suppressed": "bb_configuration"}
             secret = _resolve_webhook_secret(wh, self._paths)
             payload = self.build_webhook_payload(rule, event)
             kwargs: dict[str, Any] = {

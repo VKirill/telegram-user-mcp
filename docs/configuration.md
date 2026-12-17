@@ -24,6 +24,8 @@
 | `TG_TRIGGERS_FILE` | `<root>/triggers/<account>.json` | Path to the trigger rules and schedules JSON file |
 | `TG_TRIGGER_TIMEOUT` | `60` | Timeout for each trigger `argv` command, seconds |
 | `TG_WEBHOOK_ALLOW_HOSTS` | `""` (deny all) | Comma- or whitespace-separated allowlist of exact hosts or `*.domain.tld` wildcards for outbound webhooks |
+| `TG_BB_WEBHOOK_URL` | unset | Optional fixed HTTPS endpoint for [BB Inbox](../integrations/bb-plugin-telegram-inbox/README.md). Configure on both the MCP server and listener |
+| `TG_WEBHOOK_SECRET_BB_INBOX` | unset | Dedicated signing key of at least 32 characters for BB Inbox. Configure via the secret manager on both processes and in the plugin |
 | `TG_WEBHOOK_SECRET` / `TG_WEBHOOK_SECRET_FILE` | — | Default HMAC-SHA256 signing secret (`TG_WEBHOOK_SECRET` overrides `TG_WEBHOOK_SECRET_FILE`; per-rule `secret_env` overrides both) |
 | `TG_WEBHOOK_TIMEOUT` | `15` | Outbound webhook HTTP request timeout, seconds (`>= 1`) |
 | `TG_WEBHOOK_RETRIES` | `3` | Maximum outbound webhook attempts on transient network errors, HTTP 429, or 5xx (`>= 0`) |

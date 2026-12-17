@@ -37,7 +37,7 @@
 | `telegram_poll_results` | Fetch current vote counts and options for a poll message |
 | `telegram_open_webapp` | Request a signed Telegram Mini App launch URL (`button`, `main`, `app`, or `simple` mode) (dry-run unless `execute: true`) |
 | `telegram_webhook_list` | List realtime trigger rules, scheduled jobs, and read-only inbound hook summaries |
-| `telegram_webhook_create` | Create a realtime rule or scheduled job in `triggers/<account>.json` (dry-run unless `execute: true`) |
+| `telegram_webhook_create` | Preview a realtime rule or scheduled job. For [BB Inbox](../integrations/bb-plugin-telegram-inbox/README.md) use the native BB tool `telegram_bb_route` first and pass its `bb_inbox: true` arguments. Apply with `execute: true` |
 | `telegram_webhook_update` | Update fields or toggle `enabled` on a named rule or schedule (dry-run unless `execute: true`) |
 | `telegram_webhook_delete` | Delete a named rule or schedule from `triggers/<account>.json` (dry-run unless `execute: true`) |
 | `telegram_webhook_test` | Match a sample event offline against rules, or deliver a `webhook.test` POST with `deliver: true, execute: true` |

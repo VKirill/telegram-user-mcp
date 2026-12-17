@@ -31,6 +31,7 @@ telegram-user-mcp/
 │   ├── export/            # Background full-chat export job and completion webhooks
 │   ├── triggers/          # Realtime events, scheduled digests, MCP webhook CRUD tools (tools.py), inbound hooks
 │   └── infrastructure/    # Config, CLI/output/logging, errors, outbox, webhooks, client_process, mcp/, telegram/
+├── integrations/bb-plugin-telegram-inbox/  # Optional signed event receiver and native BB agent tool
 ├── tests/                 # Unified unittest suite (including test_architecture.py)
 ├── skills/                # Agent skills shipped to users (telegram-user, telegram-rich-messages)
 ├── examples/              # launchd/systemd units, MCP client config, triggers example

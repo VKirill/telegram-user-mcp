@@ -1,6 +1,6 @@
 ---
 name: telegram-user
-description: "Use the user's own Telegram account through the telegram-user MCP server: read and summarize chats, channels, folders, topics and posts, search and export messages, download attachments, transcribe voice messages, manage drafts, reactions, polls, buttons, Mini Apps and webhooks, and send or schedule text, files and Rich Messages as the user. Trigger for tasks on t.me/telegram.me links, Telegram account data, or authorized sends. Not for incidental links, generic Telegram advice, BotFather/Bot API setup or other social networks."
+description: "Use the user's own Telegram account through the telegram-user MCP server: read and summarize chats, channels, folders, topics and posts, search and export messages, download attachments, transcribe voice messages, manage drafts, reactions, polls, buttons, Mini Apps and webhooks, and send or schedule text, files and Rich Messages as the user. Use for Telegram webhooks, mentions, BB thread wakeups, subscriptions and digests («вебхук», «когда напишет», «разбуди тред»). Trigger for tasks on t.me/telegram.me links, Telegram account data, or authorized sends. Not for incidental links, generic Telegram advice, BotFather/Bot API setup or other social networks."
 ---
 
 # Telegram user account (MCP)
@@ -10,6 +10,10 @@ Everything goes through the tools of the **telegram-user MCP server**. This skil
 ## When to use
 
 Use it when the result needs data from the user's account or an action as the user: «сделай сводку последних 20 постов», «найди чат по названию», «выгрузи переписку за август», «скачай файл из поста», «отправь мне в Избранное», «запланируй сообщение», «сохрани черновик», «открой мини-апп». A bare link without a task, a passing mention of Telegram, or Bot API questions are not a reason to touch the account.
+
+## Live events and BB
+
+For «когда напишет», «упомянули», «по слову», «выгрузка за сутки» or «передай в тред», open [the webhook recipes](references/webhooks.md). Start with `telegram_webhook_list`. In BB prefer `telegram_bb_route` and `telegram_webhook_create` with `bb_inbox:true` when available. Scope the rule, preview both operations and verify real delivery separately. Local command rules are owner-managed. Monitoring alone grants no permission to reply.
 
 ## Tools
 

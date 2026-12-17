@@ -12,6 +12,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
+from urllib.parse import urlsplit
 
 try:
     import fcntl
@@ -36,6 +37,7 @@ from telegram_user_mcp.infrastructure.webhooks import (
 )
 
 from .models import (
+    BB_SIGNING_ENV,
     VALID_EVENTS,
     VALID_EXPORT_MEDIA_KINDS,
     VALID_SCHEDULE_KINDS,
@@ -615,6 +617,32 @@ def _ensure_mcp_mutable_entry(
         )
 
 
+def _bb_target() -> dict[str, str]:
+    url = os.environ.get("TG_BB_WEBHOOK_URL", "")
+    parts = urlsplit(url)
+    if (parts.scheme != "https" or not parts.hostname or parts.username is not None
+            or parts.query or parts.fragment
+            or not parts.path.endswith("/api/v1/plugins/telegram-inbox/http/events")):
+        raise ValueError("Configure TG_BB_WEBHOOK_URL with the HTTPS Telegram Inbox route")
+    if len(os.environ.get(BB_SIGNING_ENV, "").strip()) < 32:
+        raise ValueError(f"Configure {BB_SIGNING_ENV} on both the MCP server and listener")
+    return {"url": url, "secret_env": BB_SIGNING_ENV, "payload_mode": "metadata"}
+
+
+def _check_bb_scope(item: TriggerRule | ScheduledRule) -> None:
+    if not isinstance(item, TriggerRule) or not re.fullmatch(r"bb-inbox-[a-f0-9]{24}", item.name):
+        raise ValueError("Use the live rule returned by the telegram_bb_route tool")
+    if (len(item.chat_ids) != 1 or 0 in item.chat_ids or item.folder or not item.events
+            or not set(item.events) <= {"message", "album"}):
+        raise ValueError("BB Inbox requires one chat and message or album events")
+    if next(iter(item.chat_ids)) > 0 and (not item.private_only or item.from_ids != item.chat_ids):
+        raise ValueError("Private BB Inbox rules must pin the same chat and sender")
+    if next(iter(item.chat_ids)) < 0 and (
+        item.private_only or len(item.from_ids) > 1 or any(sender <= 0 for sender in item.from_ids)
+    ):
+        raise ValueError("Group BB Inbox rules allow at most one positive sender ID")
+
+
 def _webhook_create_handler(args: dict[str, Any], ctx: ToolContext) -> str:
     execute = opt_bool(args, "execute", default=False)
     kind = _normalize_create_kind(args.get("kind", "rule"))
@@ -630,6 +658,12 @@ def _webhook_create_handler(args: dict[str, Any], ctx: ToolContext) -> str:
             _reject_disallowed_mcp_fields(nested_val, op="create")
     data = _extract_create_dict(args, kind)
     _reject_disallowed_mcp_fields(data, op="create")
+    bb_inbox = opt_bool(args, "bb_inbox", default=False)
+    data.pop("bb_inbox", None)
+    if bb_inbox:
+        if kind != "rule" or "webhook" in args or "webhook" in data:
+            raise ValueError("bb_inbox requires a live rule without a webhook override")
+        data["webhook"] = _bb_target()
     if data.get("webhook") is None:
         _logger.warning("webhook op=create rejected missing_webhook kind=%s", kind)
         raise ValueError(
@@ -642,6 +676,10 @@ def _webhook_create_handler(args: dict[str, Any], ctx: ToolContext) -> str:
         item = ScheduledRule.from_dict(data)
 
     _ensure_mcp_mutable_entry(item, kind, op="create")
+    if bb_inbox:
+        _check_bb_scope(item)
+    elif item.webhook and item.webhook.secret_env == BB_SIGNING_ENV:
+        raise ValueError("Use bb_inbox for the reserved signing key")
     if item.webhook is None:  # pragma: no cover - defensive guard
         raise ValueError("webhook configuration is required when creating via MCP tools")
     _validate_mcp_secret_env(item.webhook.secret_env, op="create", name=item.name)
@@ -752,6 +790,14 @@ def _webhook_update_handler(args: dict[str, Any], ctx: ToolContext) -> str:
                 raise ValueError(f"Schedule already exists: {updated.name}")
 
         _ensure_mcp_mutable_entry(updated, kind, op="update")
+        if current.webhook and current.webhook.secret_env == BB_SIGNING_ENV:
+            if updated.webhook != current.webhook or updated.name != current.name:
+                raise ValueError("Cannot redirect a BB Inbox subscription")
+            _check_bb_scope(updated)
+            if updated.chat_ids != current.chat_ids or updated.from_ids != current.from_ids:
+                raise ValueError("Rebind in BB to change the chat or sender")
+        elif updated.webhook and updated.webhook.secret_env == BB_SIGNING_ENV:
+            raise ValueError("Use bb_inbox for the reserved signing key")
         if updated.webhook is None:  # pragma: no cover - defensive guard
             raise ValueError("webhook configuration is required")
         _validate_mcp_secret_env(updated.webhook.secret_env, op="update", name=updated.name)
@@ -932,6 +978,8 @@ def _webhook_test_handler(
         target_rule_name = target_rule.name
 
     _validate_mcp_secret_env(secret_env, op="test", name=target_rule_name or "webhook.test")
+    if secret_env == BB_SIGNING_ENV and target_url != _bb_target()["url"]:
+        raise ValueError("BB Inbox destination has changed")
     validated_url = _validate_target_url(
         target_url,
         ctx,
@@ -1021,6 +1069,7 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
         ToolSpec(
             name="telegram_webhook_create",
             description=(
+                "For a BB thread use bb_inbox=true with the rule from telegram_bb_route. "
                 "Create a realtime HTTP webhook rule or scheduled job in the triggers config (hot-reloaded "
                 "by tg_triggers). Validates regex syntax, schedule bounds, and webhook URL against "
                 "TG_WEBHOOK_ALLOW_HOSTS; local subprocess argv and on_start triggers are owner-managed "
@@ -1038,6 +1087,10 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
                     "rule": {
                         "type": "object",
                         "description": "Optional nested rule/schedule object instead of top-level fields",
+                    },
+                    "bb_inbox": {
+                        "type": "boolean",
+                        "description": "Use the configured signed BB Inbox destination for a live rule. Omit webhook.",
                     },
                     "name": {"type": "string", "description": "Unique rule or schedule name"},
                     "enabled": {"type": "boolean"},

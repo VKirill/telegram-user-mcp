@@ -11,6 +11,10 @@
 | **3. Job callbacks** | `telegram_export`, `telegram_download`, `telegram_transcribe` | Notify an allowlisted `webhook_url` when a job completes |
 | **4. MCP CRUD & inbound hooks** | `telegram_webhook_*` + `POST /hooks/<name>` | Manage rules via MCP tools and accept authenticated external triggers |
 
+## Native BB delivery
+
+The optional [Telegram Inbox plugin](../integrations/bb-plugin-telegram-inbox/README.md) binds a live rule to a BB thread. Preview `telegram_bb_route` in that thread and pass the returned arguments to `telegram_webhook_create`. The top-level `bb_inbox:true` selects a fixed, signed metadata destination. Only one chat and message or album events are supported. See [agent examples](../skills/telegram-user/references/webhooks.md) for rule filters and shutdown.
+
 ## Level 1: Realtime Telegram event webhooks
 
 In `triggers/<account>.json`, rules in `rules` subscribe to live MTProto updates via `events`:

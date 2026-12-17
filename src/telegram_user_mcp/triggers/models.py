@@ -21,6 +21,7 @@ VALID_EVENTS: frozenset[str] = frozenset(
     }
 )
 VALID_PAYLOAD_MODES: frozenset[str] = frozenset({"metadata", "full"})
+BB_SIGNING_ENV = "TG_WEBHOOK_SECRET_BB_INBOX"
 VALID_SCHEDULE_KINDS: frozenset[str] = frozenset(
     {"daily_digest", "stale_chats", "incremental_export"}
 )
@@ -229,6 +230,8 @@ class WebhookTarget:
         }
         if self.secret_env is not None:
             out["has_secret_env"] = True
+            if self.secret_env == BB_SIGNING_ENV:
+                out["bb_inbox"] = True
         if self.headers:
             out["headers"] = {k: "[redacted]" for k, _ in self.headers}
         return out
