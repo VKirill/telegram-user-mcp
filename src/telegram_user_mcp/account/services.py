@@ -25,8 +25,12 @@ from .models import (
     PasswordInvalid,
     PasswordNeeded,
     mask_phone,
+    normalize_chat_about,
+    normalize_chat_username,
     normalize_topic_query,
     validate_api_credentials,
+    validate_chat_kind,
+    validate_chat_title,
     validate_topics_limit,
 )
 
@@ -461,3 +465,39 @@ class TopicsService:
         count = int(result.get("count", len(topics)))
         emit({"count": count, "returned": len(topics)})
         self._log.info("topics listed count=%d returned=%d", count, len(topics))
+
+
+class ChatManagementService:
+    """Create broadcast channels and supergroups on the owner's Telegram account."""
+
+    def __init__(self, gateway: AccountGateway) -> None:
+        self._gateway = gateway
+        self._log = get_logger(__name__)
+
+    async def create(
+        self,
+        title: str,
+        kind: str = "channel",
+        *,
+        about: str | None = None,
+        username: str | None = None,
+        forum: bool = False,
+        execute: bool = False,
+    ) -> dict[str, Any]:
+        """Validate inputs and create a Telegram channel or supergroup (dry-run by default)."""
+        clean_title = validate_chat_title(title)
+        clean_kind = validate_chat_kind(kind)
+        clean_about = normalize_chat_about(about)
+        clean_username = normalize_chat_username(username)
+        if forum and clean_kind != "group":
+            raise UserError("forum=true is only valid when kind='group'")
+        result = await self._gateway.create_chat(
+            clean_title,
+            clean_kind,
+            about=clean_about,
+            username=clean_username,
+            forum=bool(forum),
+            execute=bool(execute),
+        )
+        emit(result)
+        return result

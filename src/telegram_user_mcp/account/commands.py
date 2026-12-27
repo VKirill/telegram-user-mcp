@@ -9,6 +9,7 @@ from telegram_user_mcp.infrastructure.cli import CommandSpec, positive
 from telegram_user_mcp.infrastructure.telegram.client import create_client
 
 from .services import (
+    ChatManagementService,
     DialogsService,
     FoldersService,
     InfoService,
@@ -80,6 +81,19 @@ async def _run_topics(client: Any, args: Any, paths: Any) -> None:
     ).list(args.target, query=args.query, limit=args.limit)
 
 
+async def _run_create_chat(client: Any, args: Any, paths: Any) -> None:
+    from .gateway import AccountGateway
+
+    await ChatManagementService(AccountGateway(client)).create(
+        args.title,
+        args.kind,
+        about=args.about,
+        username=args.username,
+        forum=bool(args.forum),
+        execute=bool(args.execute),
+    )
+
+
 def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """Register account subcommands on the root CLI parser."""
     subparsers.add_parser("status").set_defaults(
@@ -129,4 +143,14 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     topics_parser.add_argument("--limit", type=positive, default=50)
     topics_parser.set_defaults(
         command_spec=CommandSpec(name="topics", flow="authorized", run=_run_topics)
+    )
+    create_parser = subparsers.add_parser("create-chat")
+    create_parser.add_argument("title", help="Channel or group title")
+    create_parser.add_argument("--kind", choices=("channel", "group"), default="channel")
+    create_parser.add_argument("--about", default="", help="Optional description (up to 255 chars)")
+    create_parser.add_argument("--username", default=None, help="Optional public @username")
+    create_parser.add_argument("--forum", action="store_true", help="Enable forum topics (groups only)")
+    create_parser.add_argument("--execute", action="store_true", help="Actually create (dry-run by default)")
+    create_parser.set_defaults(
+        command_spec=CommandSpec(name="create-chat", flow="authorized", run=_run_create_chat)
     )

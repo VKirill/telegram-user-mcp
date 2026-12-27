@@ -171,3 +171,49 @@ def forum_topic_record(topic: Any) -> dict[str, Any] | None:
         "top_message": int(raw_top) if raw_top is not None else None,
         "date": _format_iso_date(getattr(topic, "date", None)),
     }
+
+
+CHAT_TITLE_MAX_LEN = 128
+CHAT_ABOUT_MAX_LEN = 255
+_CHAT_KINDS = ("channel", "group")
+_USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{4,31}$")
+
+
+def validate_chat_title(title: str) -> str:
+    """Validate and strip a Telegram channel/group title."""
+    cleaned = str(title or "").strip()
+    if not cleaned:
+        raise UserError("Chat title must not be empty")
+    if len(cleaned) > CHAT_TITLE_MAX_LEN:
+        raise UserError(f"Chat title must be at most {CHAT_TITLE_MAX_LEN} characters")
+    return cleaned
+
+
+def validate_chat_kind(kind: str) -> str:
+    """Validate chat creation kind: 'channel' or 'group'."""
+    cleaned = str(kind or "").strip().lower()
+    if cleaned not in _CHAT_KINDS:
+        raise UserError("Chat kind must be 'channel' or 'group'")
+    return cleaned
+
+
+def normalize_chat_about(about: str | None) -> str:
+    """Validate and normalize an optional channel/group description."""
+    cleaned = str(about or "").strip()
+    if len(cleaned) > CHAT_ABOUT_MAX_LEN:
+        raise UserError(f"Chat description must be at most {CHAT_ABOUT_MAX_LEN} characters")
+    return cleaned
+
+
+def normalize_chat_username(username: str | None) -> str | None:
+    """Normalize an optional public @username (5-32 alphanumeric/underscore chars starting with a letter)."""
+    if username is None:
+        return None
+    cleaned = str(username).strip().lstrip("@")
+    if not cleaned:
+        return None
+    if not _USERNAME_RE.fullmatch(cleaned):
+        raise UserError(
+            "Public username must be 5-32 characters (letters, digits, underscores) starting with a letter"
+        )
+    return cleaned

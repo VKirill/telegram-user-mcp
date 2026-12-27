@@ -299,3 +299,77 @@ class AccountGateway:
             "count": len(peer_ids),
             "folder_id": folder_id,
         }
+
+    async def create_chat(
+        self,
+        title: str,
+        kind: str,
+        *,
+        about: str = "",
+        username: str | None = None,
+        forum: bool = False,
+        execute: bool = False,
+    ) -> dict[str, Any]:
+        """Create a broadcast channel or supergroup, optionally setting a public @username."""
+        is_channel = kind == "channel"
+        use_forum = bool(forum and not is_channel)
+        if not execute:
+            return {
+                "operation": "create_chat",
+                "dry_run": True,
+                "kind": kind,
+                "title": title,
+                "about": about,
+                "username": username,
+                "forum": use_forum,
+            }
+
+        res = await self._client(
+            functions.channels.CreateChannelRequest(
+                title=title,
+                about=about,
+                broadcast=is_channel,
+                megagroup=not is_channel,
+                forum=use_forum,
+            )
+        )
+        chats = list(getattr(res, "chats", ()) or ())
+        if not chats:
+            raise UserError("Telegram did not return the created chat")
+        created = chats[0]
+        peer_id = self.peer_id(created)
+        actual_username: str | None = None
+        username_error: str | None = None
+
+        if username:
+            try:
+                input_channel = await self._client.get_input_entity(created)
+                await self._client(
+                    functions.channels.UpdateUsernameRequest(
+                        channel=input_channel,
+                        username=username,
+                    )
+                )
+                actual_username = username
+            except (
+                errors.UsernameOccupiedError,
+                errors.UsernameInvalidError,
+                errors.ChannelsAdminPublicTooMuchError,
+            ) as exc:
+                username_error = type(exc).__name__
+
+        result: dict[str, Any] = {
+            "operation": "create_chat",
+            "status": "created",
+            "kind": kind,
+            "id": peer_id,
+            "title": getattr(created, "title", title),
+            "about": about,
+            "username": actual_username,
+            "link": f"https://t.me/{actual_username}" if actual_username else None,
+            "forum": use_forum,
+        }
+        if username_error:
+            result["username_error"] = username_error
+        log.info("create_chat kind=%s id=%s username=%s", kind, peer_id, actual_username)
+        return result

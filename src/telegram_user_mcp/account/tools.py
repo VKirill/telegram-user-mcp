@@ -149,4 +149,40 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
             ]
             + (["--query", a["query"]] if a.get("query") else []),
         ),
+        ToolSpec(
+            name="telegram_create_chat",
+            description=(
+                "Create a new Telegram broadcast channel (kind='channel') or supergroup (kind='group'), "
+                "optionally setting a description, forum topics (groups only), and public @username. "
+                "Dry-run unless execute: true."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Title of the channel or group (1-128 chars)"},
+                    "kind": {
+                        "type": "string",
+                        "enum": ["channel", "group"],
+                        "description": "'channel' for a broadcast channel (default), 'group' for a supergroup",
+                    },
+                    "about": {"type": "string", "description": "Optional description (up to 255 chars)"},
+                    "username": {
+                        "type": "string",
+                        "description": "Optional public @username (5-32 chars, letters/digits/underscores)",
+                    },
+                    "forum": {"type": "boolean", "description": "Enable forum topics (valid for kind='group' only)"},
+                    "execute": {"type": "boolean", "description": "Must be true to create; otherwise dry-run"},
+                },
+                "required": ["title"],
+            },
+            argv=lambda a: [
+                "create-chat",
+                f"--kind={a.get('kind') or 'channel'}",
+            ]
+            + ([f"--about={a['about']}"] if a.get("about") else [])
+            + ([f"--username={a['username']}"] if a.get("username") else [])
+            + (["--forum"] if a.get("forum") is True else [])
+            + (["--execute"] if a.get("execute") is True else [])
+            + ["--", str(a["title"])],
+        ),
     ]
