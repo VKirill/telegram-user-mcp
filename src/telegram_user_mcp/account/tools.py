@@ -185,4 +185,29 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
             + (["--execute"] if a.get("execute") is True else [])
             + ["--", str(a["title"])],
         ),
+        ToolSpec(
+            name="telegram_edit_chat",
+            description=(
+                "Edit an existing Telegram channel or supergroup: update its title, description (about, up to 255 chars), "
+                "and/or profile photo (upload the image to the server outbox first, then pass its file name in photo). "
+                "Dry-run unless execute: true."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Channel or group: @username, t.me link, or chat id"},
+                    "title": {"type": "string", "description": "Optional new title (1-128 chars)"},
+                    "about": {"type": "string", "description": "Optional new description (up to 255 chars)"},
+                    "photo": {"type": "string", "description": "Optional photo file name in the server outbox"},
+                    "execute": {"type": "boolean", "description": "Must be true to apply changes; otherwise dry-run"},
+                },
+                "required": ["target"],
+            },
+            argv=lambda a: ["edit-chat"]
+            + ([f"--title={a['title']}"] if a.get("title") is not None else [])
+            + ([f"--about={a['about']}"] if a.get("about") is not None else [])
+            + ([f"--photo={a['photo']}"] if a.get("photo") is not None else [])
+            + (["--execute"] if a.get("execute") is True else [])
+            + ["--", str(a["target"])],
+        ),
     ]

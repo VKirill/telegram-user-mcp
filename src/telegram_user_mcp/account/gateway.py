@@ -373,3 +373,70 @@ class AccountGateway:
             result["username_error"] = username_error
         log.info("create_chat kind=%s id=%s username=%s", kind, peer_id, actual_username)
         return result
+
+    async def edit_chat(
+        self,
+        peer: Any,
+        *,
+        title: str | None = None,
+        about: str | None = None,
+        photo_path: str | None = None,
+        execute: bool = False,
+    ) -> dict[str, Any]:
+        """Update title, description (about), and/or profile photo of a channel or supergroup."""
+        entity = await self.get_entity(peer)
+        peer_id = self.peer_id(entity)
+        current_title = getattr(entity, "title", None)
+        if not execute:
+            return {
+                "operation": "edit_chat",
+                "dry_run": True,
+                "id": peer_id,
+                "current_title": current_title,
+                "title": title,
+                "about": about,
+                "photo": photo_path,
+            }
+
+        input_peer = await self._client.get_input_entity(entity)
+        updated_fields: list[str] = []
+
+        if title is not None:
+            await self._client(
+                functions.channels.EditTitleRequest(
+                    channel=input_peer,
+                    title=title,
+                )
+            )
+            updated_fields.append("title")
+
+        if about is not None:
+            await self._client(
+                functions.messages.EditChatAboutRequest(
+                    peer=input_peer,
+                    about=about,
+                )
+            )
+            updated_fields.append("about")
+
+        if photo_path is not None:
+            uploaded = await self._client.upload_file(photo_path)
+            await self._client(
+                functions.channels.EditPhotoRequest(
+                    channel=input_peer,
+                    photo=types.InputChatUploadedPhoto(file=uploaded),
+                )
+            )
+            updated_fields.append("photo")
+
+        result: dict[str, Any] = {
+            "operation": "edit_chat",
+            "status": "updated",
+            "id": peer_id,
+            "title": title if title is not None else current_title,
+            "about": about,
+            "photo_updated": photo_path is not None,
+            "updated_fields": updated_fields,
+        }
+        log.info("edit_chat id=%s fields=%s", peer_id, updated_fields)
+        return result

@@ -94,6 +94,20 @@ async def _run_create_chat(client: Any, args: Any, paths: Any) -> None:
     )
 
 
+async def _run_edit_chat(client: Any, args: Any, paths: Any) -> None:
+    from .gateway import AccountGateway
+
+    await ChatManagementService(AccountGateway(client)).edit(
+        args.target,
+        title=args.title,
+        about=args.about,
+        photo=args.photo,
+        outbox_dir=paths.outbox_dir,
+        execute=bool(args.execute),
+        messages_gw=messaging.MessagesGateway(client),
+    )
+
+
 def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """Register account subcommands on the root CLI parser."""
     subparsers.add_parser("status").set_defaults(
@@ -153,4 +167,13 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     create_parser.add_argument("--execute", action="store_true", help="Actually create (dry-run by default)")
     create_parser.set_defaults(
         command_spec=CommandSpec(name="create-chat", flow="authorized", run=_run_create_chat)
+    )
+    edit_parser = subparsers.add_parser("edit-chat")
+    edit_parser.add_argument("target", help="t.me link, @username, or chat ID")
+    edit_parser.add_argument("--title", default=None, help="New channel or group title")
+    edit_parser.add_argument("--about", default=None, help="New description (up to 255 chars)")
+    edit_parser.add_argument("--photo", default=None, help="Profile photo file name in the outbox")
+    edit_parser.add_argument("--execute", action="store_true", help="Actually update (dry-run by default)")
+    edit_parser.set_defaults(
+        command_spec=CommandSpec(name="edit-chat", flow="authorized", run=_run_edit_chat)
     )

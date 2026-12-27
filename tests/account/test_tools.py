@@ -65,6 +65,7 @@ class AccountToolsTests(unittest.TestCase):
                 "telegram_archive_peers",
                 "telegram_topics",
                 "telegram_create_chat",
+                "telegram_edit_chat",
             },
         )
 

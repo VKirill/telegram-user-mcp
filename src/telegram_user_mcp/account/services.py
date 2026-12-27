@@ -501,3 +501,40 @@ class ChatManagementService:
         )
         emit(result)
         return result
+
+    async def edit(
+        self,
+        target: str,
+        *,
+        title: str | None = None,
+        about: str | None = None,
+        photo: str | None = None,
+        outbox_dir: Any = None,
+        execute: bool = False,
+        messages_gw: Any = None,
+    ) -> dict[str, Any]:
+        """Validate inputs and edit title, description, and/or photo of an existing channel/group."""
+        from telegram_user_mcp.infrastructure.outbox import outbox_file
+
+        if title is None and about is None and photo is None:
+            raise UserError("Specify at least one of: title, about, or photo")
+        clean_title = validate_chat_title(title) if title is not None else None
+        clean_about = normalize_chat_about(about) if about is not None else None
+        resolved_photo: str | None = None
+        if photo is not None:
+            if outbox_dir is None:
+                raise UserError("Outbox directory is not configured for photo upload")
+            resolved_photo = str(outbox_file(outbox_dir, photo))
+        if messages_gw is not None:
+            peer, _, _ = await messages_gw.resolve(target)
+        else:
+            peer = target
+        result = await self._gateway.edit_chat(
+            peer,
+            title=clean_title,
+            about=clean_about,
+            photo_path=resolved_photo,
+            execute=bool(execute),
+        )
+        emit(result)
+        return result
