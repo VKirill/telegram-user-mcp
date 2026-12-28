@@ -199,6 +199,7 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
                     "title": {"type": "string", "description": "Optional new title (1-128 chars)"},
                     "about": {"type": "string", "description": "Optional new description (up to 255 chars)"},
                     "photo": {"type": "string", "description": "Optional photo file name in the server outbox"},
+                    "export_invite": {"type": "boolean", "description": "Return or export the primary invite link"},
                     "execute": {"type": "boolean", "description": "Must be true to apply changes; otherwise dry-run"},
                 },
                 "required": ["target"],
@@ -207,6 +208,7 @@ def tools(ctx: ToolContext) -> list[ToolSpec]:
             + ([f"--title={a['title']}"] if a.get("title") is not None else [])
             + ([f"--about={a['about']}"] if a.get("about") is not None else [])
             + ([f"--photo={a['photo']}"] if a.get("photo") is not None else [])
+            + (["--export-invite"] if a.get("export_invite") is True else [])
             + (["--execute"] if a.get("execute") is True else [])
             + ["--", str(a["target"])],
         ),

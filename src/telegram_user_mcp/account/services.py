@@ -509,15 +509,16 @@ class ChatManagementService:
         title: str | None = None,
         about: str | None = None,
         photo: str | None = None,
+        export_invite: bool = False,
         outbox_dir: Any = None,
         execute: bool = False,
         messages_gw: Any = None,
     ) -> dict[str, Any]:
-        """Validate inputs and edit title, description, and/or photo of an existing channel/group."""
+        """Validate inputs and edit title, description, photo, or export invite link of a channel/group."""
         from telegram_user_mcp.infrastructure.outbox import outbox_file
 
-        if title is None and about is None and photo is None:
-            raise UserError("Specify at least one of: title, about, or photo")
+        if title is None and about is None and photo is None and not export_invite:
+            raise UserError("Specify at least one of: title, about, photo, or export_invite")
         clean_title = validate_chat_title(title) if title is not None else None
         clean_about = normalize_chat_about(about) if about is not None else None
         resolved_photo: str | None = None
@@ -534,6 +535,7 @@ class ChatManagementService:
             title=clean_title,
             about=clean_about,
             photo_path=resolved_photo,
+            export_invite=bool(export_invite),
             execute=bool(execute),
         )
         emit(result)

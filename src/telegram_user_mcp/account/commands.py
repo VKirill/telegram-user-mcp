@@ -102,6 +102,7 @@ async def _run_edit_chat(client: Any, args: Any, paths: Any) -> None:
         title=args.title,
         about=args.about,
         photo=args.photo,
+        export_invite=bool(args.export_invite),
         outbox_dir=paths.outbox_dir,
         execute=bool(args.execute),
         messages_gw=messaging.MessagesGateway(client),
@@ -173,6 +174,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     edit_parser.add_argument("--title", default=None, help="New channel or group title")
     edit_parser.add_argument("--about", default=None, help="New description (up to 255 chars)")
     edit_parser.add_argument("--photo", default=None, help="Profile photo file name in the outbox")
+    edit_parser.add_argument("--export-invite", action="store_true", help="Return or create primary invite link")
     edit_parser.add_argument("--execute", action="store_true", help="Actually update (dry-run by default)")
     edit_parser.set_defaults(
         command_spec=CommandSpec(name="edit-chat", flow="authorized", run=_run_edit_chat)

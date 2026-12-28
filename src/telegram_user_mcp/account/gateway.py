@@ -381,9 +381,10 @@ class AccountGateway:
         title: str | None = None,
         about: str | None = None,
         photo_path: str | None = None,
+        export_invite: bool = False,
         execute: bool = False,
     ) -> dict[str, Any]:
-        """Update title, description (about), and/or profile photo of a channel or supergroup."""
+        """Update title, description (about), profile photo, and/or export invite link of a channel/supergroup."""
         entity = await self.get_entity(peer)
         peer_id = self.peer_id(entity)
         current_title = getattr(entity, "title", None)
@@ -396,10 +397,12 @@ class AccountGateway:
                 "title": title,
                 "about": about,
                 "photo": photo_path,
+                "export_invite": export_invite,
             }
 
         input_peer = await self._client.get_input_entity(entity)
         updated_fields: list[str] = []
+        invite_link: str | None = None
 
         if title is not None:
             await self._client(
@@ -429,6 +432,17 @@ class AccountGateway:
             )
             updated_fields.append("photo")
 
+        if export_invite:
+            full = await self._client(functions.channels.GetFullChannelRequest(channel=input_peer))
+            existing = getattr(getattr(full, "full_chat", None), "exported_invite", None)
+            existing_link = getattr(existing, "link", None)
+            if existing_link:
+                invite_link = str(existing_link)
+            else:
+                inv = await self._client(functions.messages.ExportChatInviteRequest(peer=input_peer))
+                invite_link = str(getattr(inv, "link", "") or "") or None
+            updated_fields.append("invite_link")
+
         result: dict[str, Any] = {
             "operation": "edit_chat",
             "status": "updated",
@@ -436,6 +450,7 @@ class AccountGateway:
             "title": title if title is not None else current_title,
             "about": about,
             "photo_updated": photo_path is not None,
+            "invite_link": invite_link,
             "updated_fields": updated_fields,
         }
         log.info("edit_chat id=%s fields=%s", peer_id, updated_fields)
